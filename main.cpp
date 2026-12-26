@@ -2,6 +2,8 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <string.h>
+#include <elf.h>
 
 MYMOD(my.gtasa.speedo, MySpeedo, 0.2, Me)
 NEEDGAME(com.rockstargames.gtasa)
@@ -209,6 +211,55 @@ static void Touch_hook(int type, int finger, int x, int y)
     }
 }
 
+// Перехват через таблицу вызовов (GOT): код игры не переписывается,
+// меняется только адрес, по которому игра вызывает функцию.
+static int HookGot(uintptr_t base, const char* name, void* hook, void** orig)
+{
+    const Elf32_Ehdr* eh = (const Elf32_Ehdr*)base;
+    const Elf32_Phdr* ph = (const Elf32_Phdr*)(base + eh->e_phoff);
+    const Elf32_Dyn* dyn = nullptr;
+    for (int i = 0; i < eh->e_phnum; ++i)
+        if (ph[i].p_type == PT_DYNAMIC) dyn = (const Elf32_Dyn*)(base + ph[i].p_vaddr);
+    if (!dyn) return 0;
+
+    const Elf32_Sym* sym = nullptr;
+    const char* str = nullptr;
+    const Elf32_Rel* rel[2] = { nullptr, nullptr };
+    size_t size[2] = { 0, 0 };
+    for (; dyn->d_tag != DT_NULL; ++dyn)
+    {
+        switch (dyn->d_tag)
+        {
+            case DT_SYMTAB:   sym = (const Elf32_Sym*)(base + dyn->d_un.d_ptr); break;
+            case DT_STRTAB:   str = (const char*)(base + dyn->d_un.d_ptr); break;
+            case DT_JMPREL:   rel[0] = (const Elf32_Rel*)(base + dyn->d_un.d_ptr); break;
+            case DT_PLTRELSZ: size[0] = dyn->d_un.d_val; break;
+            case DT_REL:      rel[1] = (const Elf32_Rel*)(base + dyn->d_un.d_ptr); break;
+            case DT_RELSZ:    size[1] = dyn->d_un.d_val; break;
+        }
+    }
+    if (!sym || !str) return 0;
+
+    int count = 0;
+    for (int t = 0; t < 2; ++t)
+    {
+        if (!rel[t]) continue;
+        for (size_t i = 0; i < size[t] / sizeof(Elf32_Rel); ++i)
+        {
+            unsigned type = ELF32_R_TYPE(rel[t][i].r_info);
+            if (type != 21 && type != 22) continue;   // GLOB_DAT, JUMP_SLOT
+            if (strcmp(str + sym[ELF32_R_SYM(rel[t][i].r_info)].st_name, name) != 0) continue;
+
+            uintptr_t slot = base + rel[t][i].r_offset;
+            aml->Unprot(slot, sizeof(void*));
+            if (!count) *orig = *(void**)slot;
+            *(void**)slot = hook;
+            ++count;
+        }
+    }
+    return count;
+}
+
 ON_MOD_LOAD()
 {
     Log("load: старт", "w");
@@ -232,11 +283,14 @@ ON_MOD_LOAD()
     SYM(RenderFontBuffer,  "_ZN5CFont16RenderFontBufferEv");
     SYM(RsGlobal,          "RsGlobal");
 
-    void* draw  = (void*)aml->GetSym(game, "_ZN4CHud4DrawEv");
-    void* touch = (void*)aml->GetSym(game, "_Z14AND_TouchEventiiii");
-    if (!ok || !draw) { Log("load: функции не найдены"); return; }
-    aml->Hook(draw, (void*)HudDraw_hook, (void**)&HudDraw_orig);
-    // перехват нажатий временно выключен: проверяем, не из-за него ли вылет
-    // if (touch) aml->Hook(touch, (void*)Touch_hook, (void**)&Touch_orig);
+    if (!ok) { Log("load: функции не найдены"); return; }
+
+    uintptr_t base = aml->GetLib("libGTASA.so");
+    if (!base || !HookGot(base, "_ZN4CHud4DrawEv", (void*)HudDraw_hook, (void**)&HudDraw_orig))
+    {
+        Log("load: вызов CHud::Draw не найден");
+        return;
+    }
+    // нажатия (Touch_hook) пока не подключаем: сначала проверяем спидометр
     Log("load: готово");
 }
