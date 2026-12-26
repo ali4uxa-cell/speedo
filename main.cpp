@@ -39,6 +39,18 @@ static const CRGBA WHITE = {255,255,255,255}, GREY = {150,155,170,230},
                    DARK = {20,20,30,170}, RED = {220,30,30,255},
                    BLUE = {40,174,228,255}, YELLOW = {255,210,60,255};
 
+// журнал шагов для поиска вылета
+#define LOG_PATH "/storage/emulated/0/Android/data/com.rockstargames.gtasa/files/speedo_log.txt"
+static void Log(const char* msg, const char* mode = "a")
+{
+    FILE* f = fopen(LOG_PATH, mode);
+    if (!f) return;
+    fprintf(f, "%s\n", msg);
+    fclose(f);
+}
+static bool traced = false;   // первый кадр в машине уже записан
+#define STEP(msg) do { if (!traced) Log(msg); } while (0)
+
 static float btnX[3], btnY, btnR;
 static bool  visible = false;   // кнопки активны только пока нарисованы
 
@@ -81,8 +93,12 @@ static void HudDraw_hook()
     HudDraw_orig();
     visible = false;
 
+    static bool entered = false;
+    if (!entered) { Log("hud: hook"); entered = true; }
+
     void* veh = MyVehicle();
     if (!veh) return;
+    STEP("1 машина найдена");
 
     float w = (float)RsGlobal[1], h = (float)RsGlobal[2];
     float* v = (float*)((uintptr_t)veh + V_SPEED);
@@ -93,9 +109,11 @@ static void HudDraw_hook()
     bool locked = AT(int, V_DOORLOCK) == 2;
     bool lights = ((AT(uint8_t, V_LIGHTS) >> 3) & 3) == 2;
 
+    STEP("2 данные машины прочитаны");
     RenderState(1, nullptr);      // без текстуры
     RenderState(12, (void*)1);    // прозрачность
 
+    STEP("3 настройки рисования");
     // круг
     float cx = w * 0.72f, cy = h * 0.76f, R = h * 0.11f;
     Arc(cx, cy, R*0.76f, R*1.04f, 130, 410, DARK);
@@ -104,6 +122,7 @@ static void HudDraw_hook()
     float part = fminf(kmh / 240.0f, 1.0f);
     if (part > 0.0f) Arc(cx, cy, R*0.80f, R, 132, 132 + 276*part, BLUE);
 
+    STEP("4 круг нарисован");
     // кнопки
     btnR = h * 0.055f;
     btnY = h * 0.91f;
@@ -135,6 +154,7 @@ static void HudDraw_hook()
     Arc(x + s*0.15f, y, s*0.5f, s*0.7f, -90, 90, fc);
     Rect(x + s*0.05f, y - s*0.7f, x + s*0.22f, y + s*0.7f, fc);
 
+    STEP("5 кнопки нарисованы");
     // текст
     char buf[16];
     SetProportional(1);
@@ -143,6 +163,7 @@ static void HudDraw_hook()
     SetEdge(2);
     CRGBA textColor = WHITE;
     SetColor(&textColor);
+    STEP("6 шрифт настроен");
     snprintf(buf, sizeof(buf), "%d", (int)kmh);
     Text(buf, cx, cy - R*0.5f, h / 600.0f);
     if (kmh < 1.0f)     snprintf(buf, sizeof(buf), "N");
@@ -150,7 +171,10 @@ static void HudDraw_hook()
     else                snprintf(buf, sizeof(buf), "%d", gear);
     Text(buf, cx, cy + R*0.1f, h / 800.0f);
     Text("KM/H", cx, cy + R*0.6f, h / 1000.0f);
+    STEP("7 текст добавлен");
     RenderFontBuffer();
+    STEP("8 кадр готов");
+    traced = true;
 
     visible = true;
 }
@@ -187,11 +211,12 @@ static void Touch_hook(int type, int finger, int x, int y)
 
 ON_MOD_LOAD()
 {
+    Log("load: старт", "w");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
     bool ok = true;
-    #define SYM(var, name) do { *(uintptr_t*)&var = aml->GetSym(game, name); if (!var) ok = false; } while (0)
+    #define SYM(var, name) do { *(uintptr_t*)&var = aml->GetSym(game, name); if (!var) { ok = false; Log(name); } } while (0)
     SYM(FindPlayerVehicle, "_Z17FindPlayerVehicleib");
     SYM(FindPlayerPed,     "_Z13FindPlayerPedi");
     SYM(Poly,              "_ZN9CSprite2d13Draw2DPolygonEffffffffRK5CRGBA");
@@ -209,7 +234,8 @@ ON_MOD_LOAD()
 
     void* draw  = (void*)aml->GetSym(game, "_ZN4CHud4DrawEv");
     void* touch = (void*)aml->GetSym(game, "_Z14AND_TouchEventiiii");
-    if (!ok || !draw) return;
+    if (!ok || !draw) { Log("load: функции не найдены"); return; }
     aml->Hook(draw, (void*)HudDraw_hook, (void**)&HudDraw_orig);
     if (touch) aml->Hook(touch, (void*)Touch_hook, (void**)&Touch_orig);
+    Log("load: готово");
 }
