@@ -1,0 +1,214 @@
+#include <mod/amlmod.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdint.h>
+
+MYMOD(my.gtasa.speedo, MySpeedo, 0.2, Me)
+NEEDGAME(com.rockstargames.gtasa)
+
+struct CRGBA { uint8_t r, g, b, a; };
+
+// смещения CVehicle для 32-битной 2.00
+#define V_SPEED      0x48
+#define V_FLAGS      0x42C   // бит 4: двигатель включён
+#define V_FLAGS5     0x431   // бит 1: двигатель не работает
+#define V_DRIVER     0x464
+#define V_LIGHTS     0x4AC   // биты 3-4: 1 = выкл, 2 = вкл
+#define V_GEAR       0x4BC
+#define V_DOORLOCK   0x4FC   // 1 = открыто, 2 = закрыто
+#define AT(T, off) (*(T*)((uintptr_t)veh + (off)))
+
+static void  (*HudDraw_orig)();
+static void  (*Touch_orig)(int, int, int, int);
+static void* (*FindPlayerVehicle)(int, bool);
+static void* (*FindPlayerPed)(int);
+static void  (*Poly)(float,float,float,float,float,float,float,float,const CRGBA&);
+static void  (*RenderState)(int, void*);
+static void  (*AsciiToGxtChar)(const char*, uint16_t*);
+static void  (*PrintString)(float, float, uint16_t*);
+static void  (*SetScale)(float);
+static void  (*SetColor)(CRGBA);
+static void  (*SetFontStyle)(uint8_t);
+static void  (*SetOrientation)(uint8_t);
+static void  (*SetProportional)(uint8_t);
+static void  (*SetEdge)(int8_t);
+static void  (*RenderFontBuffer)();
+static int*  RsGlobal;
+
+static const CRGBA WHITE = {255,255,255,255}, GREY = {150,155,170,230},
+                   DARK = {20,20,30,170}, RED = {220,30,30,255},
+                   BLUE = {40,174,228,255}, YELLOW = {255,210,60,255};
+
+static float btnX[3], btnY, btnR;
+static bool  visible = false;   // кнопки активны только пока нарисованы
+
+// кусок кольца; углы в градусах по часовой стрелке от оси X
+static void Arc(float cx, float cy, float r0, float r1, float a0, float a1, const CRGBA& c)
+{
+    int n = (int)(fabsf(a1 - a0) / 10.0f) + 1;
+    for (int i = 0; i < n; ++i)
+    {
+        float p = (a0 + (a1 - a0) * i / n) * 0.0174533f;
+        float q = (a0 + (a1 - a0) * (i + 1) / n) * 0.0174533f;
+        Poly(cx + cosf(p)*r1, cy + sinf(p)*r1,  cx + cosf(q)*r1, cy + sinf(q)*r1,
+             cx + cosf(p)*r0, cy + sinf(p)*r0,  cx + cosf(q)*r0, cy + sinf(q)*r0, c);
+    }
+}
+
+static void Rect(float x1, float y1, float x2, float y2, const CRGBA& c)
+{
+    Poly(x1, y2, x2, y2, x1, y1, x2, y1, c);
+}
+
+static void Text(const char* s, float x, float y, float scale)
+{
+    uint16_t gxt[32] = {0};
+    AsciiToGxtChar(s, gxt);
+    SetScale(scale);
+    PrintString(x, y, gxt);
+}
+
+// машина, за рулём которой сидит игрок; иначе nullptr
+static void* MyVehicle()
+{
+    void* veh = FindPlayerVehicle(-1, false);
+    if (!veh || AT(void*, V_DRIVER) != FindPlayerPed(-1)) return nullptr;
+    return veh;
+}
+
+static void HudDraw_hook()
+{
+    HudDraw_orig();
+    visible = false;
+
+    void* veh = MyVehicle();
+    if (!veh) return;
+
+    float w = (float)RsGlobal[1], h = (float)RsGlobal[2];
+    float* v = (float*)((uintptr_t)veh + V_SPEED);
+    float kmh = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]) * 180.0f;
+    int gear = AT(uint8_t, V_GEAR);
+
+    bool engine = !(AT(uint8_t, V_FLAGS5) & 0x02);
+    bool locked = AT(int, V_DOORLOCK) == 2;
+    bool lights = ((AT(uint8_t, V_LIGHTS) >> 3) & 3) == 2;
+
+    RenderState(1, nullptr);      // без текстуры
+    RenderState(12, (void*)1);    // прозрачность
+
+    // круг
+    float cx = w * 0.72f, cy = h * 0.76f, R = h * 0.11f;
+    Arc(cx, cy, R*0.76f, R*1.04f, 130, 410, DARK);
+    Arc(cx, cy, R*0.80f, R,       132, 370, GREY);
+    Arc(cx, cy, R*0.80f, R,       370, 408, RED);
+    float part = fminf(kmh / 240.0f, 1.0f);
+    if (part > 0.0f) Arc(cx, cy, R*0.80f, R, 132, 132 + 276*part, BLUE);
+
+    // кнопки
+    btnR = h * 0.055f;
+    btnY = h * 0.91f;
+    for (int i = 0; i < 3; ++i)
+    {
+        btnX[i] = w * 0.30f + i * btnR * 2.5f;
+        Arc(btnX[i], btnY, 0, btnR, 0, 360, DARK);
+        Arc(btnX[i], btnY, btnR*0.92f, btnR, 0, 360, WHITE);
+    }
+
+    float s = btnR * 0.5f;
+    // замок
+    const CRGBA& lc = locked ? RED : WHITE;
+    float x = btnX[0], y = btnY;
+    Rect(x - s*0.7f, y - s*0.1f, x + s*0.7f, y + s*0.8f, lc);
+    Arc(x, y - s*0.25f, s*0.3f, s*0.5f, 180, 360, lc);
+    Rect(x - s*0.5f, y - s*0.25f, x - s*0.3f, y, lc);
+    if (locked) Rect(x + s*0.3f, y - s*0.25f, x + s*0.5f, y, lc);
+    // двигатель
+    const CRGBA& ec = engine ? WHITE : RED;
+    x = btnX[1];
+    Arc(x, y, s*0.55f, s*0.78f, -55, 235, ec);
+    Rect(x - s*0.11f, y - s, x + s*0.11f, y - s*0.1f, ec);
+    // фары
+    const CRGBA& fc = lights ? YELLOW : WHITE;
+    x = btnX[2];
+    for (int i = -1; i <= 1; ++i)
+        Rect(x - s*0.9f, y + i*s*0.45f - s*0.09f, x - s*0.1f, y + i*s*0.45f + s*0.09f, fc);
+    Arc(x + s*0.15f, y, s*0.5f, s*0.7f, -90, 90, fc);
+    Rect(x + s*0.05f, y - s*0.7f, x + s*0.22f, y + s*0.7f, fc);
+
+    // текст
+    char buf[16];
+    SetProportional(1);
+    SetFontStyle(1);
+    SetOrientation(0);
+    SetEdge(2);
+    SetColor(WHITE);
+    snprintf(buf, sizeof(buf), "%d", (int)kmh);
+    Text(buf, cx, cy - R*0.5f, h / 600.0f);
+    if (kmh < 1.0f)     snprintf(buf, sizeof(buf), "N");
+    else if (gear == 0) snprintf(buf, sizeof(buf), "R");
+    else                snprintf(buf, sizeof(buf), "%d", gear);
+    Text(buf, cx, cy + R*0.1f, h / 800.0f);
+    Text("KM/H", cx, cy + R*0.6f, h / 1000.0f);
+    RenderFontBuffer();
+
+    visible = true;
+}
+
+static void Touch_hook(int type, int finger, int x, int y)
+{
+    Touch_orig(type, finger, x, y);
+    if (type != 2 || !visible) return;   // 2 = нажатие
+
+    void* veh = MyVehicle();
+    if (!veh) return;
+
+    for (int i = 0; i < 3; ++i)
+    {
+        float dx = x - btnX[i], dy = y - btnY;
+        if (dx*dx + dy*dy > btnR*btnR) continue;
+
+        if (i == 0)
+            AT(int, V_DOORLOCK) = AT(int, V_DOORLOCK) == 2 ? 1 : 2;
+        else if (i == 1)
+        {
+            bool broken = AT(uint8_t, V_FLAGS5) & 0x02;
+            if (broken) { AT(uint8_t, V_FLAGS5) &= ~0x02; AT(uint8_t, V_FLAGS) |= 0x10; }
+            else        { AT(uint8_t, V_FLAGS5) |= 0x02;  AT(uint8_t, V_FLAGS) &= ~0x10; }
+        }
+        else
+        {
+            int now = (AT(uint8_t, V_LIGHTS) >> 3) & 3;
+            int next = now == 2 ? 1 : 2;
+            AT(uint8_t, V_LIGHTS) = (AT(uint8_t, V_LIGHTS) & ~0x18) | (next << 3);
+        }
+    }
+}
+
+ON_MOD_LOAD()
+{
+    void* game = aml->GetLibHandle("libGTASA.so");
+    if (!game) return;
+
+    bool ok = true;
+    #define SYM(var, name) do { *(uintptr_t*)&var = aml->GetSym(game, name); if (!var) ok = false; } while (0)
+    SYM(FindPlayerVehicle, "_Z17FindPlayerVehicleib");
+    SYM(FindPlayerPed,     "_Z13FindPlayerPedi");
+    SYM(Poly,              "_ZN9CSprite2d13Draw2DPolygonEffffffffRK5CRGBA");
+    SYM(RenderState,       "_Z16RwRenderStateSet13RwRenderStatePv");
+    SYM(AsciiToGxtChar,    "_Z14AsciiToGxtCharPKcPt");
+    SYM(PrintString,       "_ZN5CFont11PrintStringEffPt");
+    SYM(SetScale,          "_ZN5CFont8SetScaleEf");
+    SYM(SetColor,          "_ZN5CFont8SetColorE5CRGBA");
+    SYM(SetFontStyle,      "_ZN5CFont12SetFontStyleEh");
+    SYM(SetOrientation,    "_ZN5CFont14SetOrientationEh");
+    SYM(SetProportional,   "_ZN5CFont15SetProportionalEh");
+    SYM(SetEdge,           "_ZN5CFont7SetEdgeEa");
+    SYM(RenderFontBuffer,  "_ZN5CFont16RenderFontBufferEv");
+    SYM(RsGlobal,          "RsGlobal");
+
+    void* draw  = (void*)aml->GetSym(game, "_ZN4CHud4DrawEv");
+    void* touch = (void*)aml->GetSym(game, "_Z14AND_TouchEventiiii");
+    if (!ok || !draw) return;
+    aml->Hook(draw, (void*)HudDraw_hook, (void**)&HudDraw_orig);
+    if (touch) aml->Hook(touch, (void*)Touch_hook, (void**)&Touch_orig);
+}
