@@ -90,11 +90,11 @@ static void* MyVehicle()
 
 static void HudDraw_hook()
 {
-    HudDraw_orig();
-    visible = false;
-
     static bool entered = false;
-    if (!entered) { Log("hud: hook"); entered = true; }
+    if (!entered) Log("hud: до игры");
+    HudDraw_orig();
+    if (!entered) { Log("hud: после игры"); entered = true; }
+    visible = false;
 
     void* veh = MyVehicle();
     if (!veh) return;
@@ -236,6 +236,7 @@ ON_MOD_LOAD()
     void* touch = (void*)aml->GetSym(game, "_Z14AND_TouchEventiiii");
     if (!ok || !draw) { Log("load: функции не найдены"); return; }
     aml->Hook(draw, (void*)HudDraw_hook, (void**)&HudDraw_orig);
-    if (touch) aml->Hook(touch, (void*)Touch_hook, (void**)&Touch_orig);
+    // перехват нажатий временно выключен: проверяем, не из-за него ли вылет
+    // if (touch) aml->Hook(touch, (void*)Touch_hook, (void**)&Touch_orig);
     Log("load: готово");
 }
