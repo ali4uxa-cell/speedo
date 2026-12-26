@@ -27,7 +27,7 @@ static void  (*RenderState)(int, void*);
 static void  (*AsciiToGxtChar)(const char*, uint16_t*);
 static void  (*PrintString)(float, float, uint16_t*);
 static void  (*SetScale)(float);
-static void  (*SetColor)(CRGBA);
+static void  (*SetColor)(CRGBA*);     // игра ждёт цвет по указателю
 static void  (*SetFontStyle)(uint8_t);
 static void  (*SetOrientation)(uint8_t);
 static void  (*SetProportional)(uint8_t);
@@ -141,7 +141,8 @@ static void HudDraw_hook()
     SetFontStyle(1);
     SetOrientation(0);
     SetEdge(2);
-    SetColor(WHITE);
+    CRGBA textColor = WHITE;
+    SetColor(&textColor);
     snprintf(buf, sizeof(buf), "%d", (int)kmh);
     Text(buf, cx, cy - R*0.5f, h / 600.0f);
     if (kmh < 1.0f)     snprintf(buf, sizeof(buf), "N");
