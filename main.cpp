@@ -2,6 +2,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <sys/mman.h>
 
 MYMOD(my.gtasa.speedo, MySpeedo, 0.2, Me)
 NEEDGAME(com.rockstargames.gtasa)
@@ -211,26 +212,23 @@ static void Touch_hook(int type, int finger, int x, int y)
 
 // Перехват через таблицу вызовов (GOT): код игры не переписывается,
 // меняется только адрес, по которому игра вызывает функцию.
-// Смещения таблицы взяты из этой libGTASA.so (32 бит, 2.00).
-#define GOT_START 0x66E4D8
-#define GOT_SIZE  0xBB20
-static int HookGot(uintptr_t base, uintptr_t target, void* hook, void** orig)
+// Адреса взяты из этой libGTASA.so (32 бит, 2.00).
+#define ADDR_HUD_DRAW   0x43A3FC   // сама CHud::Draw
+#define SLOT_HUD_DRAW   0x6737EC   // ячейка с её адресом
+#define SLOT_TOUCH      0x675DE4   // ячейка с адресом AND_TouchEvent
+static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 {
-    int count = 0;
-    for (uintptr_t slot = base + GOT_START; slot < base + GOT_START + GOT_SIZE; slot += 4)
-    {
-        if ((*(uintptr_t*)slot & ~1u) != (target & ~1u)) continue;
-        aml->Unprot(slot, sizeof(void*));
-        *orig = *(void**)slot;
-        *(void**)slot = hook;
-        ++count;
-    }
-    return count;
+    uintptr_t page = slot & ~(uintptr_t)0xFFF;
+    if (mprotect((void*)page, 0x1000, PROT_READ | PROT_WRITE) != 0) return false;
+    if (!*(void**)slot) return false;
+    *orig = *(void**)slot;
+    *(void**)slot = hook;
+    return true;
 }
 
 ON_MOD_LOAD()
 {
-    Log("load: старт", "w");
+    Log("load: старт v5", "w");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
@@ -253,15 +251,23 @@ ON_MOD_LOAD()
 
     if (!ok) { Log("load: функции не найдены"); return; }
 
-    uintptr_t base  = aml->GetLib("libGTASA.so");
-    uintptr_t draw  = aml->GetSym(game, "_ZN4CHud4DrawEv");
-    uintptr_t touch = aml->GetSym(game, "_Z14AND_TouchEventiiii");
-    if (!base || !draw || !HookGot(base, draw, (void*)HudDraw_hook, (void**)&HudDraw_orig))
+    uintptr_t draw = aml->GetSym(game, "_ZN4CHud4DrawEv");
+    if (!draw) { Log("load: CHud::Draw не найдена"); return; }
+    // начало библиотеки в памяти считаем по самой функции
+    uintptr_t base = (draw & ~(uintptr_t)1) - ADDR_HUD_DRAW;
+
+    char info[128];
+    snprintf(info, sizeof(info), "base %08x, getlib %08x, slot %08x, draw %08x",
+             (unsigned)base, (unsigned)aml->GetLib("libGTASA.so"),
+             (unsigned)*(uintptr_t*)(base + SLOT_HUD_DRAW), (unsigned)draw);
+    Log(info);
+
+    if (!HookSlot(base + SLOT_HUD_DRAW, (void*)HudDraw_hook, (void**)&HudDraw_orig))
     {
-        Log("load: вызов CHud::Draw не найден");
+        Log("load: не удалось подменить вызов");
         return;
     }
-    if (!touch || !HookGot(base, touch, (void*)Touch_hook, (void**)&Touch_orig))
-        Log("load: нажатия не найдены, кнопки не работают");
+    if (!HookSlot(base + SLOT_TOUCH, (void*)Touch_hook, (void**)&Touch_orig))
+        Log("load: кнопки не подключены");
     Log("load: готово");
 }
