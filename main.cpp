@@ -213,6 +213,47 @@ static void* MyVehicle()
 }
 
 
+// замок. Значение 2 в игре закрывает двери для всех, и для самого игрока тоже,
+// поэтому рядом с машиной пешком игрока дверь на время открывается
+static void*     lockCar  = nullptr;   // последняя машина игрока
+static uintptr_t lockType = 0;         // её тип: вдруг на этом месте уже другой объект
+static bool      unlocked = false;     // игрок сам открыл замок
+
+static const float* Pos(const void* e)
+{
+    uintptr_t m = *(const uintptr_t*)((uintptr_t)e + 0x14);
+    return (const float*)(m ? m + 0x30 : (uintptr_t)e + 0x04);
+}
+
+static void SetLock(void* veh, bool lock)
+{
+    int& d = *(int*)((uintptr_t)veh + V_DOORLOCK);
+    if (d >= 0 && d <= 2) d = lock ? 2 : 1;      // особые замки миссий не трогаем
+}
+
+static void UpdateLock(void* mine)
+{
+    if (mine)
+    {
+        if (mine != lockCar)
+        {
+            if (lockCar && *(uintptr_t*)lockCar == lockType) SetLock(lockCar, false);
+            lockCar = mine;
+            lockType = *(uintptr_t*)mine;
+            unlocked = false;
+        }
+        SetLock(mine, !unlocked);
+        return;
+    }
+    void* ped = FindPlayerPed(-1);
+    if (!lockCar || !ped || *(uintptr_t*)lockCar != lockType) return;
+    const float* a = Pos(ped);
+    const float* b = Pos(lockCar);
+    float dx = a[0]-b[0], dy = a[1]-b[1], dz = a[2]-b[2];
+    bool near = dx*dx + dy*dy + dz*dz < 6.0f*6.0f;
+    SetLock(lockCar, !unlocked && !near);
+}
+
 // чтение памяти без вылета: по неверному адресу просто вернёт false
 static bool SafeRead(uintptr_t addr, void* out, size_t size)
 {
@@ -300,11 +341,11 @@ static void Icons(float cx, float iy, float R, bool lights, bool locked, bool en
                   const CRGBA& car, const CRGBA* shade)
 {
     static const CRGBA OFF  = {100,101,103,255};   // погашенные фары и полоски
-    static const CRGBA DARK = {38,38,40,255};      // замок закрыт / двигатель заглушен
+    static const CRGBA DARK = {38,38,40,255};      // двигатель заглушен
     const CRGBA& cc    = shade ? *shade : car;
     const CRGBA& lamp  = shade ? *shade : (lights ? WHITE : OFF);
     const CRGBA& lines = shade ? *shade : OFF;
-    const CRGBA& li    = shade ? *shade : (locked ? DARK : WHITE);
+    const CRGBA& li    = shade ? *shade : (locked ? WHITE : RED);
     const CRGBA& ei    = shade ? *shade : (engine ? WHITE : DARK);
     float u = R / 78.0f;
     auto Box = [&](float x, float x1, float y1, float x2, float y2, const CRGBA& c)
@@ -322,12 +363,14 @@ static void Icons(float cx, float iy, float R, bool lights, bool locked, bool en
 
     x = cx + 17.5f*u;                              // замок: дужка со скошенными углами
     Box(x, -5.5f, -0.8f, 5.5f, 5.9f, li);
-    Box(x, -2.5f, -6.1f, 2.5f, -4.4f, li);
+    float up = locked ? 0.0f : -2.0f;            // у открытого дужка поднята
+    Box(x, -2.5f, -6.1f + up, 2.5f, -4.4f + up, li);
     for (int s = -1; s <= 1; s += 2)
     {
-        Box(x, s < 0 ? -4.5f : 2.8f, -4.6f, s < 0 ? -2.8f : 4.5f, -0.7f, li);
-        Poly(x + s*4.5f*u, iy - 4.6f*u,  x + s*2.5f*u, iy - 4.6f*u,
-             x + s*2.5f*u, iy - 6.1f*u,  x + s*2.5f*u, iy - 6.1f*u, li);
+        float leg = s > 0 && !locked ? -3.0f : -0.7f;   // правый конец вышел из корпуса
+        Box(x, s < 0 ? -4.5f : 2.8f, -4.6f + up, s < 0 ? -2.8f : 4.5f, leg, li);
+        float top = iy + (up - 6.1f)*u, side = iy + (up - 4.6f)*u;
+        Poly(x + s*4.5f*u, side,  x + s*2.5f*u, side,  x + s*2.5f*u, top,  x + s*2.5f*u, top, li);
     }
 
     x = cx + 52.5f*u;                              // питание
@@ -375,12 +418,13 @@ static void ButtonIcons(bool lights, bool locked, bool engine)
 {
     float r = btnR, y = btnY;
     // замок
-    const CRGBA& lc = locked ? RED : WHITE;
+    const CRGBA& lc = locked ? WHITE : RED;
     float x = btnX[0];
     Rect(x - r*0.29f, y - r*0.07f, x + r*0.29f, y + r*0.31f, lc);
-    Arc(x, y - r*0.13f, r*0.115f, r*0.195f, 180, 360, lc);
-    Rect(x - r*0.195f, y - r*0.13f, x - r*0.115f, y - r*0.06f, lc);
-    Rect(x + r*0.115f, y - r*0.13f, x + r*0.195f, y - r*0.06f, lc);
+    float up = locked ? 0.0f : r*0.11f;
+    Arc(x, y - r*0.13f - up, r*0.115f, r*0.195f, 180, 360, lc);
+    Rect(x - r*0.195f, y - r*0.13f - up, x - r*0.115f, y - r*0.06f, lc);
+    Rect(x + r*0.115f, y - r*0.13f - up, x + r*0.195f, y - (locked ? r*0.06f : r*0.19f), lc);
     // двигатель
     const CRGBA& ec = engine ? WHITE : RED;
     x = btnX[1];
@@ -390,7 +434,7 @@ static void ButtonIcons(bool lights, bool locked, bool engine)
     const CRGBA& fc = lights ? YELLOW : WHITE;
     x = btnX[2];
     for (int i = -1; i <= 1; ++i)
-        Rect(x - r*0.60f, y + i*r*0.24f - r*0.055f, x - r*0.05f, y + i*r*0.24f + r*0.055f, fc);
+        Rect(x - r*(i == 0 ? 0.72f : 0.54f), y + i*r*0.24f - r*0.055f, x - r*0.05f, y + i*r*0.24f + r*0.055f, fc);
     Rect(x + r*0.09f, y - r*0.37f, x + r*0.23f, y + r*0.37f, fc);
     Arc(x + r*0.22f, y, r*0.23f, r*0.37f, -90, 90, fc);
 }
@@ -400,6 +444,7 @@ static void HudDraw_hook()
     HudDraw_orig();
 
     void* veh = MyVehicle();
+    UpdateLock(veh);
     if (!veh) return;
 
     float w = (float)RsGlobal[1], h = (float)RsGlobal[2];
@@ -416,7 +461,7 @@ static void HudDraw_hook()
         if (kmh < 2.0f) { kmh = 0.0f; v[0] = 0.0f; v[1] = 0.0f; }
         AT(uint8_t, V_FLAGS) &= ~0x10;
     }
-    bool locked = AT(int, V_DOORLOCK) == 2;
+    bool locked = !unlocked;
     bool lights = ((AT(uint8_t, V_LIGHTS) >> 3) & 3) == 2;
 
     // запоминаем настройки графики, чтобы вернуть их другим модам
@@ -480,7 +525,7 @@ static void HudDraw_hook()
     btnY = h * 0.91f;
     for (int i = 0; i < 3; ++i)
     {
-        btnX[i] = w * 0.295f + i * btnR * 2.5f;
+        btnX[i] = w * 0.295f - h * 0.145f + i * btnR * 2.5f;   // в 1 мм от стрелок
         Arc(btnX[i], btnY, 0,          btnR*0.925f, 0, 360, GLASS);   // тёмный прозрачный круг
         Arc(btnX[i], btnY, btnR*0.925f, btnR,       0, 360, RIM);     // тонкая белая обводка
     }
@@ -546,6 +591,7 @@ static void Touch_hook(int type, int finger, int x, int y)
     Touch_orig(type, finger, x, y);
     // 2 = нажатие; в паузе и меню спидометр не рисуется, и кнопки молчат
     if (type != 2 || Now() - drawnAt > 0.5) return;
+    if (x < btnX[0] - btnR * 1.15f) return;   // левее уже стрелки управления
 
     void* veh = MyVehicle();
     if (!veh) return;
@@ -562,7 +608,10 @@ static void Touch_hook(int type, int finger, int x, int y)
     if (i >= 0)
     {
         if (i == 0)
-            AT(int, V_DOORLOCK) = AT(int, V_DOORLOCK) == 2 ? 1 : 2;
+        {
+            unlocked = !unlocked;
+            UpdateLock(veh);
+        }
         else if (i == 1)
         {
             if (engineOff == veh) { engineOff = nullptr; AT(uint8_t, V_FLAGS) |= 0x10; }
@@ -604,7 +653,7 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v34", "w");
+    Log("load: старт v36", "w");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
