@@ -327,9 +327,13 @@ static void UpdateLock(void* mine)
 // чтение памяти без вылета: по неверному адресу просто вернёт false
 static bool SafeRead(uintptr_t addr, void* out, size_t size)
 {
-    static int fd = open("/proc/self/mem", O_RDONLY);
-    if (fd < 0 || addr < 0x10000) return false;
-    return pread64(fd, out, size, (off64_t)addr) == (ssize_t)size;
+    // через трубу: на неверном адресе write вернёт ошибку, а /proc/self/mem не нужен
+    static int fd[2];
+    static bool ready = pipe(fd) == 0;
+    if (!ready || addr < 0x10000 || size > 512) return false;
+    ssize_t n = write(fd[1], (const void*)addr, size);
+    if (n <= 0) return false;
+    return read(fd[0], out, (size_t)n) == n && (size_t)n == size;
 }
 
 // настоящие скорости переключения из настроек машины (handling)
@@ -615,6 +619,34 @@ static void ClickSound()
     was = lit;
 }
 
+static void** ModelInfos;   // список описаний всех моделей игры
+
+// настоящие точки фар (out[0..2]) и задних огней (out[3..5]) из модели, справа от центра
+static bool LampDummies(int16_t model, float out[6])
+{
+    uintptr_t info = 0;
+    if (!ModelInfos || model < 0 || model >= 20000 ||
+        !SafeRead((uintptr_t)(ModelInfos + model), &info, sizeof(info))) return false;
+    for (int off = 0x30; off <= 0x90; off += 4)
+    {
+        uintptr_t st = 0;
+        float d[6];
+        if (!SafeRead(info + off, &st, sizeof(st)) || (st & 3) || !SafeRead(st, d, sizeof(d))) continue;
+        if (!(d[0] >= 0.0f && d[0] < 3.0f && d[1] > 0.3f && d[1] < 10.0f && fabsf(d[2]) < 3.0f &&
+              d[3] >= 0.0f && d[3] < 3.0f && d[4] < -0.3f && d[4] > -10.0f && fabsf(d[5]) < 3.0f)) continue;
+        for (int i = 0; i < 6; ++i) out[i] = d[i];
+        return true;
+    }
+    return false;
+}
+
+// машины с отдельной секцией поворотника: сдвиг от фары (наружу, вперёд, вверх) в метрах.
+// Новую машину добавлять строкой сюда; номер модели пишется в журнал
+struct SignalSpot { int16_t model; float out, fwd, up; };
+static const SignalSpot SPOTS[] = {
+    { 554, 0.30f, 0.0f, 0.0f },     // пикап Yosemite: оранжевая секция с краю от фар
+};
+
 static void Lamps(void* mine)
 {
     // другая техника, в том числе новая на месте удалённой старой: всё выключено
@@ -641,14 +673,35 @@ static void Lamps(void* mine)
 
     float k = Fade();
     if (k <= 0.01f) return;
+    // сначала фары самой модели, если не нашлись: углы габаритной коробки
     float x = fmaxf(box[3] * 0.85f, 0.22f);
+    float lamp[6] = {x, box[4] * 0.95f, 0.0f,  x, box[1] * 0.95f, 0.0f};
+    bool exact = LampDummies(sigModel, lamp);
+    static int16_t loggedModel = -1;
+    if (loggedModel != sigModel)
+    {
+        loggedModel = sigModel;
+        char line[96];
+        snprintf(line, sizeof(line), "огни: модель %d, %s", (int)sigModel,
+                 exact ? "по фарам модели" : "по габаритам");
+        Log(line);
+    }
     float size = box[3] < 0.6f ? 0.18f : 0.3f;                  // у мотоцикла огни меньше
     for (int i = 0; i < 4; ++i)
     {
         bool left = (i & 1) == 0;
         if (sigMode == 1 && !left) continue;
         if (sigMode == 2 && left) continue;
-        float pos[3] = { left ? -x : x, i < 2 ? box[4] * 0.95f : box[1] * 0.95f, 0.0f };
+        const float* d = lamp + (i < 2 ? 0 : 3);
+        float side = fmaxf(d[0], 0.15f);                     // у мотоцикла фара одна, по центру
+        float pos[3] = { left ? -side : side, d[1] + (i < 2 ? 0.05f : -0.05f), d[2] };   // чуть перед стеклом
+        for (const SignalSpot& sp : SPOTS)
+            if (i < 2 && sp.model == sigModel)               // передние: на своей секции
+            {
+                pos[0] += left ? -sp.out : sp.out;
+                pos[1] += sp.fwd;
+                pos[2] += sp.up;
+            }
         Corona(0x53500000u + i, sigCar, 255, 140, 0, (unsigned char)(255 * k), pos, size, 150.0f,
                CoronaTex[0], 0, 0, 0, 0, 0.0f, false, 1.5f, false, 15.0f, false, false);
     }
@@ -995,7 +1048,7 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v61", "w");
+    Log("load: старт v64", "w");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
@@ -1037,6 +1090,7 @@ ON_MOD_LOAD()
     CoronaTex = (void**)aml->GetSym(game, "gpCoronaTexture");
     GetColModel = (decltype(GetColModel))aml->GetSym(game, "_ZN7CEntity11GetColModelEv");
     if (!Corona || !CoronaTex) Log("load: огни поворотников не подключены");
+    ModelInfos = (void**)aml->GetSym(game, "_ZN10CModelInfo16ms_modelInfoPtrsE");
     if (!GetColModel) Log("load: размеры техники не читаются, огни по запасным");
     FrontSound = (decltype(FrontSound))aml->GetSym(game, "_ZN12CAudioEngine24ReportFrontendAudioEventEiff");
     Audio = (void*)aml->GetSym(game, "AudioEngine");
