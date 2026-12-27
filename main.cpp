@@ -3,6 +3,9 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <sys/mman.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <time.h>
 
 MYMOD(my.gtasa.speedo, MySpeedo, 0.2, Me)
 NEEDGAME(com.rockstargames.gtasa)
@@ -91,31 +94,97 @@ static void* MyVehicle()
     return veh;
 }
 
-static void* engineOff = nullptr;   // машина с заглушенным двигателем
 
-// скорость (км/ч), на которой кончается передача. Сначала примерная,
-// после первого переключения мод запоминает настоящую для этой машины
+// чтение памяти без вылета: по неверному адресу просто вернёт false
+static bool SafeRead(uintptr_t addr, void* out, size_t size)
+{
+    static int fd = open("/proc/self/mem", O_RDONLY);
+    if (fd < 0 || addr < 0x10000) return false;
+    return pread64(fd, out, size, (off64_t)addr) == (ssize_t)size;
+}
+
+// настоящие скорости переключения из настроек машины (handling)
+static bool ReadGears(void* veh, float out[6])
+{
+    for (int off = 0x384; off <= 0x390; off += 4)
+    {
+        uint32_t handling = 0;
+        float g[6][3];   // [передача][макс, вверх, вниз]
+        if (!SafeRead((uintptr_t)veh + off, &handling, 4) || (handling & 3)) continue;
+        if (!SafeRead(handling + 0x2C, g, sizeof(g))) continue;
+        bool good = true;
+        for (int i = 1; i <= 4; ++i)
+            if (!(g[i][1] > 0.05f && g[i][1] < 3.0f && g[i][2] < g[i][1] &&
+                  (i == 1 || g[i][1] >= g[i-1][1]))) good = false;
+        if (!good || !(g[4][1] > g[1][1] * 1.5f)) continue;
+        for (int i = 0; i < 6; ++i)
+            out[i] = (g[i][1] > 0.05f && g[i][1] < 3.0f) ? g[i][1] * 180.0f : 0.0f;
+        return true;
+    }
+    return false;
+}
+
+// скорость (км/ч), на которой кончается передача
 static float ShiftSpeed(void* veh, int gear, float kmh)
 {
-    static const float DEF[6] = {30, 35, 65, 100, 140, 200};   // [0] = задняя
+    static const float DEF[6] = {35, 52, 103, 150, 190, 220};   // запасные, [0] = задняя
     static float shift[6];
     static void* car = nullptr;
     static int lastGear = 0;
     static float lastKmh = 0;
+    static bool real = false;
 
     if (veh != car)
     {
         car = veh;
-        for (int i = 0; i < 6; ++i) shift[i] = DEF[i];
+        float g[6];
+        real = ReadGears(veh, g);
+        for (int i = 0; i < 6; ++i) shift[i] = (real && g[i] > 10.0f) ? g[i] : DEF[i];
         lastGear = gear;
         lastKmh = kmh;
+        char info[160];
+        snprintf(info, sizeof(info), "передачи (%s): %.0f %.0f %.0f %.0f %.0f", real ? "из игры" : "запасные",
+                 shift[1], shift[2], shift[3], shift[4], shift[5]);
+        Log(info);
     }
-    if (lastGear >= 1 && lastGear < 5 && gear == lastGear + 1 && lastKmh > 15.0f)
+    // если настройки не прочитались, запоминаем переключения сами
+    if (!real && lastGear >= 1 && lastGear < 5 && gear == lastGear + 1 && lastKmh > 15.0f)
         shift[lastGear] = lastKmh;
     lastGear = gear;
     lastKmh = kmh;
 
     return shift[gear < 0 || gear > 5 ? 5 : gear];
+}
+
+// двигатель заглушен: техника плавно катится и не может разогнаться
+static void* engineOff = nullptr;   // машина с заглушенным двигателем
+static float coast = 0.0f;          // наибольшая разрешённая скорость
+static double coastTime = 0.0;
+
+static double Now()
+{
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+static void Coast(float* v)
+{
+    double now = Now();
+    float dt = (float)(now - coastTime);
+    coastTime = now;
+    if (dt > 0.05f) dt = 0.05f;              // после паузы без скачка
+
+    float speed = sqrtf(v[0]*v[0] + v[1]*v[1]);
+    if (speed < coast) coast = speed;        // тормоз и удары замедляют как обычно
+    // чем быстрее едет, тем сильнее сопротивление: на 100 км/ч -12 в секунду, на малой около -5
+    coast -= dt * (5.0f + coast * 180.0f * 0.07f) / 180.0f;
+    if (coast < 0.0f) coast = 0.0f;
+    if (speed > coast && speed > 0.0f)
+    {
+        float k = coast / speed;
+        v[0] *= k; v[1] *= k;
+    }
 }
 
 static void HudDraw_hook()
@@ -138,10 +207,7 @@ static void HudDraw_hook()
     bool engine = engineOff != veh;
     if (!engine)
     {
-        // двигатель заглушен: машина докатывается и не трогается с места
-        float* v = (float*)((uintptr_t)veh + V_SPEED);
-        float k = (v[0]*v[0] + v[1]*v[1] < 0.01f) ? 0.0f : 0.97f;
-        v[0] *= k; v[1] *= k;
+        Coast((float*)((uintptr_t)veh + V_SPEED));
         AT(uint8_t, V_FLAGS) &= ~0x10;
     }
     bool locked = AT(int, V_DOORLOCK) == 2;
@@ -160,7 +226,7 @@ static void HudDraw_hook()
     // полоска как тахометр: на каждой передаче доходит до красного поля
     float part = fminf(kmh / ShiftSpeed(veh, gear, kmh) * 0.95f, 1.0f);
     // на нуле видна белая риска в начале
-    Arc(cx, cy, R*0.77f, R, 121, 121 + fmaxf(6.0f, 298*part), WHITE);
+    Arc(cx, cy, R*0.77f, R, 121, 121 + fmaxf(2.5f, 298*part), WHITE);
 
     // значки под кругом: машина, фары, замок, двигатель
     float iy = cy + R*1.22f, q = R*0.11f;
@@ -234,6 +300,7 @@ static void HudDraw_hook()
     if (hp > 100) hp = 100;
     snprintf(buf, sizeof(buf), "%d", hp);
     Text(buf, cx - R*0.62f, cy + R*1.22f + R*0.02f, h / 1500.0f);
+    Text("v16", cx, cy - R*1.45f, h / 1500.0f);   // метка версии
     STEP("7 текст добавлен");
     RenderFontBuffer();
     STEP("8 кадр готов");
@@ -260,7 +327,14 @@ static void Touch_hook(int type, int finger, int x, int y)
         else if (i == 1)
         {
             if (engineOff == veh) { engineOff = nullptr; AT(uint8_t, V_FLAGS) |= 0x10; }
-            else                  { engineOff = veh;     AT(uint8_t, V_FLAGS) &= ~0x10; }
+            else
+            {
+                float* v = (float*)((uintptr_t)veh + V_SPEED);
+                engineOff = veh;
+                coast = sqrtf(v[0]*v[0] + v[1]*v[1]);
+                coastTime = Now();
+                AT(uint8_t, V_FLAGS) &= ~0x10;
+            }
         }
         else
         {
@@ -289,7 +363,7 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v14", "w");
+    Log("load: старт v16", "w");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
