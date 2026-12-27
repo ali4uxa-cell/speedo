@@ -62,9 +62,8 @@ static float btnX[3], btnY, btnR;
 static bool  visible = false;   // кнопки активны только пока нарисованы
 
 // кусок кольца; углы в градусах по часовой стрелке от оси X
-static void Arc(float cx, float cy, float r0, float r1, float a0, float a1, const CRGBA& c)
+static void Band(float cx, float cy, float r0, float r1, float a0, float a1, int n, const CRGBA& c)
 {
-    int n = (int)(fabsf(a1 - a0) / 6.0f) + 1;
     for (int i = 0; i < n; ++i)
     {
         float p = (a0 + (a1 - a0) * i / n) * 0.0174533f;
@@ -72,6 +71,19 @@ static void Arc(float cx, float cy, float r0, float r1, float a0, float a1, cons
         Poly(cx + cosf(p)*r1, cy + sinf(p)*r1,  cx + cosf(q)*r1, cy + sinf(q)*r1,
              cx + cosf(p)*r0, cy + sinf(p)*r0,  cx + cosf(q)*r0, cy + sinf(q)*r0, c);
     }
+}
+
+static void Arc(float cx, float cy, float r0, float r1, float a0, float a1, const CRGBA& c)
+{
+    // число кусочков по длине дуги: большие круги гладкие, мелкие значки дешёвые
+    int n = (int)(fabsf(a1 - a0) * 0.0174533f * r1 / 8.0f) + 4;
+    Band(cx, cy, r0, r1, a0, a1, n, c);
+    if (r1 < 40.0f) return;
+    // мягкий край у больших кругов, чтобы не было «лесенки»
+    CRGBA soft = c;
+    soft.a = (uint8_t)(c.a * 2 / 5);
+    Band(cx, cy, r1, r1 + 1.3f, a0, a1, n, soft);
+    if (r0 > 40.0f) Band(cx, cy, r0 - 1.3f, r0, a0, a1, n, soft);
 }
 
 static void Rect(float x1, float y1, float x2, float y2, const CRGBA& c)
@@ -289,7 +301,8 @@ static void HudDraw_hook()
 
     STEP("3 настройки рисования");
     // круг: чёрная обводка, серое кольцо, красная зона
-    float cx = w * 0.69f, cy = h * 0.78f, R = h * 0.072f;
+    float cx = w * 0.295f + h * 0.042f * 2.75f;   // над средней кнопкой
+    float cy = h * 0.73f, R = h * 0.0935f;
     Arc(cx, cy, R*0.72f, R*1.06f, 119, 421, BLACK);
     Arc(cx, cy, R*0.77f, R,       121, 388, TRACK);
     Arc(cx, cy, R*0.77f, R,       388, 419, RED);
@@ -321,12 +334,12 @@ static void HudDraw_hook()
     // значки под кругом: сначала чёрная обводка, потом сами значки
     float iy = cy + R*1.22f, q = R*0.11f;
     float o = fmaxf(1.5f, h * 0.0022f);
-    for (int i = 0; i < 8; ++i)
-        Icons(cx + OX[i]*o, iy + OY[i]*o, q, R, lights, locked, engine, &BLACK);
+    for (int i = 4; i < 8; ++i)
+        Icons(cx + OX[i]*o*1.4f, iy + OY[i]*o*1.4f, q, R, lights, locked, engine, &BLACK);
     Icons(cx, iy, q, R, lights, locked, engine, nullptr);
     STEP("4 круг нарисован");
     // кнопки
-    btnR = h * 0.040f;
+    btnR = h * 0.042f;
     btnY = h * 0.91f;
     for (int i = 0; i < 3; ++i)
     {
@@ -336,8 +349,8 @@ static void HudDraw_hook()
         Arc(btnX[i], btnY, btnR,        btnR*1.09f, 0, 360, BLACK);   // чёрный край
     }
 
-    for (int i = 0; i < 8; ++i)
-        ButtonIcons(OX[i]*o, OY[i]*o, lights, locked, engine, &BLACK);
+    for (int i = 4; i < 8; ++i)
+        ButtonIcons(OX[i]*o*1.4f, OY[i]*o*1.4f, lights, locked, engine, &BLACK);
     ButtonIcons(0, 0, lights, locked, engine, nullptr);
 
     STEP("5 кнопки нарисованы");
@@ -350,17 +363,17 @@ static void HudDraw_hook()
     outline = fmaxf(1.5f, h * 0.0022f);
     STEP("6 шрифт настроен");
     snprintf(buf, sizeof(buf), "%d", (int)kmh);
-    Text(buf, cx, cy - R*0.3f, h / 500.0f);
+    Text(buf, cx, cy - R*0.3f, h / 382.0f);
     if (kmh < 1.0f)     snprintf(buf, sizeof(buf), "N");
     else if (gear == 0) snprintf(buf, sizeof(buf), "R");
     else                snprintf(buf, sizeof(buf), "%d", gear);
-    Text(buf, cx, cy + R*0.42f, h / 930.0f);
-    Text("KM/H", cx, cy + R*0.82f, h / 1160.0f);
+    Text(buf, cx, cy + R*0.42f, h / 718.0f);
+    Text("KM/H", cx, cy + R*0.82f, h / 891.0f);
     int hp = (int)(AT(float, V_HEALTH) / 10.0f);
     if (hp < 0) hp = 0;
     if (hp > 100) hp = 100;
     snprintf(buf, sizeof(buf), "%d", hp);
-    Text(buf, cx - R*0.62f, cy + R*1.22f + R*0.02f, h / 1500.0f);
+    Text(buf, cx - R*0.62f, cy + R*1.22f + R*0.02f, h / 1136.0f);
     STEP("7 текст добавлен");
     STEP("8 кадр готов");
     traced = true;
@@ -410,11 +423,17 @@ static void Touch_hook(int type, int finger, int x, int y)
     void* veh = MyVehicle();
     if (!veh) return;
 
-    for (int i = 0; i < 3; ++i)
+    // ближайшая кнопка; зона нажатия заметно больше самого круга
+    int i = -1;
+    float best = btnR * btnR * 2.56f;
+    for (int k = 0; k < 3; ++k)
     {
-        float dx = x - btnX[i], dy = y - btnY;
-        if (dx*dx + dy*dy > btnR*btnR*1.7f) continue;   // зона нажатия чуть больше кнопки
-
+        float dx = x - btnX[k], dy = y - btnY;
+        float d = dx*dx + dy*dy;
+        if (d <= best) { best = d; i = k; }
+    }
+    if (i >= 0)
+    {
         if (i == 0)
             AT(int, V_DOORLOCK) = AT(int, V_DOORLOCK) == 2 ? 1 : 2;
         else if (i == 1)
@@ -458,7 +477,7 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v24", "w");
+    Log("load: старт v26", "w");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
