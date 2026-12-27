@@ -14,9 +14,10 @@ struct CRGBA { uint8_t r, g, b, a; };
 #define V_FLAGS      0x42C   // бит 4: двигатель включён
 #define V_FLAGS5     0x431   // бит 1: двигатель не работает
 #define V_DRIVER     0x464
-#define V_LIGHTS     0x4AC   // биты 3-4: 1 = выкл, 2 = вкл
-#define V_GEAR       0x4BC
-#define V_DOORLOCK   0x4FC   // 1 = открыто, 2 = закрыто
+#define V_LIGHTS     0x4B2   // биты 3-4: 1 = выкл, 2 = вкл
+#define V_GEAR       0x4C0
+#define V_HEALTH     0x4CC   // 1000 = целая машина
+#define V_DOORLOCK   0x508   // 1 = открыто, 2 = закрыто
 #define AT(T, off) (*(T*)((uintptr_t)veh + (off)))
 
 static void  (*HudDraw_orig)();
@@ -36,6 +37,7 @@ static void  (*SetEdge)(int8_t);
 static void  (*RenderFontBuffer)();
 static int*  RsGlobal;
 
+static const CRGBA BLACK = {0,0,0,255};
 static const CRGBA WHITE = {255,255,255,255}, GREY = {150,155,170,230},
                    DARK = {20,20,30,170}, RED = {220,30,30,255},
                    BLUE = {40,174,228,255}, YELLOW = {255,210,60,255};
@@ -89,6 +91,8 @@ static void* MyVehicle()
     return veh;
 }
 
+static void* engineOff = nullptr;   // машина с заглушенным двигателем
+
 static void HudDraw_hook()
 {
     static bool entered = false;
@@ -106,7 +110,15 @@ static void HudDraw_hook()
     float kmh = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]) * 180.0f;
     int gear = AT(uint8_t, V_GEAR);
 
-    bool engine = !(AT(uint8_t, V_FLAGS5) & 0x02);
+    bool engine = engineOff != veh;
+    if (!engine)
+    {
+        // двигатель заглушен: машина докатывается и не трогается с места
+        float* v = (float*)((uintptr_t)veh + V_SPEED);
+        float k = (v[0]*v[0] + v[1]*v[1] < 0.01f) ? 0.0f : 0.97f;
+        v[0] *= k; v[1] *= k;
+        AT(uint8_t, V_FLAGS) &= ~0x10;
+    }
     bool locked = AT(int, V_DOORLOCK) == 2;
     bool lights = ((AT(uint8_t, V_LIGHTS) >> 3) & 3) == 2;
 
@@ -115,21 +127,40 @@ static void HudDraw_hook()
     RenderState(12, (void*)1);    // прозрачность
 
     STEP("3 настройки рисования");
-    // круг
-    float cx = w * 0.72f, cy = h * 0.76f, R = h * 0.11f;
-    Arc(cx, cy, R*0.76f, R*1.04f, 130, 410, DARK);
-    Arc(cx, cy, R*0.80f, R,       132, 370, GREY);
-    Arc(cx, cy, R*0.80f, R,       370, 408, RED);
+    // круг: чёрная обводка, серое кольцо, красная зона
+    float cx = w * 0.76f, cy = h * 0.80f, R = h * 0.13f;
+    Arc(cx, cy, R*0.72f, R*1.06f, 119, 421, BLACK);
+    Arc(cx, cy, R*0.77f, R,       121, 388, GREY);
+    Arc(cx, cy, R*0.77f, R,       388, 419, RED);
     float part = fminf(kmh / 240.0f, 1.0f);
-    if (part > 0.0f) Arc(cx, cy, R*0.80f, R, 132, 132 + 276*part, BLUE);
+    if (part > 0.0f) Arc(cx, cy, R*0.77f, R, 121, 121 + 298*part, BLUE);
 
+    // значки под кругом: машина, фары, замок, двигатель
+    float iy = cy + R*1.22f, q = R*0.11f;
+    float ix = cx - R*0.62f;
+    Rect(ix - q*0.6f, iy - q*1.1f, ix + q*0.6f, iy - q*0.55f, WHITE);
+    Rect(ix - q*1.1f, iy - q*0.55f, ix + q*1.1f, iy + q*0.1f, WHITE);
+    ix = cx - R*0.21f;
+    Rect(ix - q*1.1f, iy - q*0.8f, ix - q*0.1f, iy + q*0.8f, lights ? YELLOW : GREY);
+    for (int i = -1; i <= 1; ++i)
+        Rect(ix + q*0.15f, iy + i*q*0.6f - q*0.13f, ix + q*1.1f, iy + i*q*0.6f + q*0.13f, WHITE);
+    ix = cx + R*0.21f;
+    const CRGBA& li = locked ? RED : WHITE;
+    Rect(ix - q*0.8f, iy - q*0.1f, ix + q*0.8f, iy + q*0.9f, li);
+    Arc(ix, iy - q*0.35f, q*0.35f, q*0.6f, 180, 360, li);
+    Rect(ix - q*0.6f, iy - q*0.35f, ix - q*0.35f, iy, li);
+    if (locked) Rect(ix + q*0.35f, iy - q*0.35f, ix + q*0.6f, iy, li);
+    ix = cx + R*0.62f;
+    const CRGBA& ei = engine ? WHITE : RED;
+    Arc(ix, iy, q*0.65f, q*0.95f, -55, 235, ei);
+    Rect(ix - q*0.14f, iy - q*1.2f, ix + q*0.14f, iy - q*0.1f, ei);
     STEP("4 круг нарисован");
     // кнопки
-    btnR = h * 0.055f;
-    btnY = h * 0.91f;
+    btnR = h * 0.046f;
+    btnY = h * 0.93f;
     for (int i = 0; i < 3; ++i)
     {
-        btnX[i] = w * 0.30f + i * btnR * 2.5f;
+        btnX[i] = w * 0.25f + i * btnR * 2.5f;
         Arc(btnX[i], btnY, 0, btnR, 0, 360, DARK);
         Arc(btnX[i], btnY, btnR*0.92f, btnR, 0, 360, WHITE);
     }
@@ -166,12 +197,17 @@ static void HudDraw_hook()
     SetColor(&textColor);
     STEP("6 шрифт настроен");
     snprintf(buf, sizeof(buf), "%d", (int)kmh);
-    Text(buf, cx, cy - R*0.5f, h / 600.0f);
+    Text(buf, cx, cy - R*0.3f, h / 275.0f);
     if (kmh < 1.0f)     snprintf(buf, sizeof(buf), "N");
     else if (gear == 0) snprintf(buf, sizeof(buf), "R");
     else                snprintf(buf, sizeof(buf), "%d", gear);
-    Text(buf, cx, cy + R*0.1f, h / 800.0f);
-    Text("KM/H", cx, cy + R*0.6f, h / 1000.0f);
+    Text(buf, cx, cy + R*0.42f, h / 515.0f);
+    Text("KM/H", cx, cy + R*0.82f, h / 645.0f);
+    int hp = (int)(AT(float, V_HEALTH) / 10.0f);
+    if (hp < 0) hp = 0;
+    if (hp > 100) hp = 100;
+    snprintf(buf, sizeof(buf), "%d", hp);
+    Text(buf, cx - R*0.62f, cy + R*1.22f + R*0.02f, h / 830.0f);
     STEP("7 текст добавлен");
     RenderFontBuffer();
     STEP("8 кадр готов");
@@ -197,9 +233,8 @@ static void Touch_hook(int type, int finger, int x, int y)
             AT(int, V_DOORLOCK) = AT(int, V_DOORLOCK) == 2 ? 1 : 2;
         else if (i == 1)
         {
-            bool broken = AT(uint8_t, V_FLAGS5) & 0x02;
-            if (broken) { AT(uint8_t, V_FLAGS5) &= ~0x02; AT(uint8_t, V_FLAGS) |= 0x10; }
-            else        { AT(uint8_t, V_FLAGS5) |= 0x02;  AT(uint8_t, V_FLAGS) &= ~0x10; }
+            if (engineOff == veh) { engineOff = nullptr; AT(uint8_t, V_FLAGS) |= 0x10; }
+            else                  { engineOff = veh;     AT(uint8_t, V_FLAGS) &= ~0x10; }
         }
         else
         {
@@ -228,7 +263,7 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v5", "w");
+    Log("load: старт v10", "w");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
