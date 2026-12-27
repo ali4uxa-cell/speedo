@@ -429,6 +429,121 @@ static void SmallNumber(const char* s, float cx, float cy, float R, const CRGBA&
     }
 }
 
+// анимация нажатия двигателя [1] и фар [2]
+static double pressAt[3] = {0.0, 0.0, 0.0};
+static const float PRESS_TIME = 0.35f;   // секунды
+
+// 0 в момент нажатия, 1 когда анимация закончилась
+static float PressT(int i)
+{
+    float t = (float)((Now() - pressAt[i]) / PRESS_TIME);
+    return t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+}
+
+// вспышка ободка вокруг кнопки
+static void Glow(float x, float y, float r, float pulse, const CRGBA& c)
+{
+    if (pulse <= 0.01f) return;
+    CRGBA glow = c;
+    glow.a = (uint8_t)(255 * pulse);
+    Arc(x, y, r*0.90f, r*(1.0f + 0.08f*pulse), 0, 360, glow);
+}
+
+// ---------- анимация двигателя по образцу (вариант 2) ----------
+// s: 0 = заглушен, 1 = заведён. Квадратики прилетают снизу и складываются в палочку,
+// при выключении всё идёт в обратную сторону
+struct Key { float x, y, a; };
+static const float EF[12] = {33,35,38,40,42,43,45,47,49,51,54,59};
+static const Key EK[4][12] = {
+    {{-0.43f,0.72f,-25}, {-0.43f,0.62f,-22}, {-0.45f,0.57f,-20}, {-0.42f,0.43f,-15}, {-0.37f,0.25f,-5}, {-0.35f,0.15f,0}, {-0.31f,-0.12f,20}, {-0.25f,-0.25f,35}, {-0.17f,-0.34f,35}, {-0.08f,-0.38f,15}, {0.00f,-0.40f,0}, {0.00f,-0.40f,0}},
+    {{-0.20f,0.70f,-30}, {-0.20f,0.60f,-25}, {-0.24f,0.46f,-20}, {-0.22f,0.32f,-10}, {-0.17f,0.20f,10}, {-0.15f,0.13f,20}, {-0.10f,-0.02f,40}, {-0.08f,-0.07f,30}, {-0.04f,-0.10f,15}, {-0.01f,-0.12f,5}, {0.00f,-0.11f,0}, {0.00f,-0.11f,0}},
+    {{0.25f,0.68f,30}, {0.25f,0.57f,25}, {0.19f,0.43f,15}, {0.18f,0.32f,5}, {0.18f,0.21f,-15}, {0.17f,0.17f,-25}, {0.11f,0.07f,-35}, {0.04f,0.05f,-20}, {0.02f,0.04f,-10}, {0.01f,0.03f,-5}, {0.00f,0.03f,0}, {0.00f,0.03f,0}},
+    {{0.43f,0.72f,25}, {0.43f,0.63f,22}, {0.39f,0.51f,18}, {0.39f,0.37f,10}, {0.40f,0.20f,0}, {0.39f,0.12f,-10}, {0.27f,-0.09f,-30}, {0.22f,-0.21f,-30}, {0.11f,-0.24f,-15}, {0.06f,-0.26f,-8}, {0.00f,-0.26f,0}, {0.00f,-0.26f,0}}
+};
+
+static float Clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+
+static CRGBA Mix(const CRGBA& a, const CRGBA& b, float t, float alpha)
+{
+    CRGBA c = a;
+    c.r = (uint8_t)(a.r + (b.r - a.r) * t);
+    c.g = (uint8_t)(a.g + (b.g - a.g) * t);
+    c.b = (uint8_t)(a.b + (b.b - a.b) * t);
+    c.a = (uint8_t)(255 * alpha);
+    return c;
+}
+
+static void Square(float cx, float cy, float hw, float hh, float deg, const CRGBA& c)
+{
+    float a = deg * 0.0174533f, cs = cosf(a), sn = sinf(a);
+    float ax = cs*hw, ay = sn*hw, bx = -sn*hh, by = cs*hh;
+    Poly(cx - ax + bx, cy - ay + by,  cx + ax + bx, cy + ay + by,
+         cx - ax - bx, cy - ay - by,  cx + ax - bx, cy + ay - by, c);
+}
+
+static void EngineIcon(float x, float y, float r, float s)
+{
+    const CRGBA off = {200, 12, 30, 255}, on = {255, 255, 255, 255}, blue = {130, 160, 176, 255};
+    float frame = 33.0f + 26.0f * s;
+    float warm = Clamp01((frame - 41.0f) / 17.0f);          // красный -> белый
+    CRGBA ring = Mix(off, on, warm, 1.0f);
+    Arc(x, y, r*0.27f, r*0.38f, -52, 232, ring);
+
+    if (s >= 0.999f) { Rect(x - r*0.06f, y - r*0.40f, x + r*0.06f, y + r*0.04f, on); return; }
+    if (s <= 0.001f) return;
+
+    int k = 0;
+    while (k < 10 && frame > EF[k+1]) ++k;
+    float m = Clamp01((frame - EF[k]) / (EF[k+1] - EF[k]));
+    float show = Clamp01((frame - 33.0f) / 7.0f);           // проявляются при вылете
+    float dots = show * Clamp01((49.0f - frame) / 4.0f);    // кружки гаснут раньше
+    float join = Clamp01((frame - 55.0f) / 3.0f);           // квадратики смыкаются
+    float tint = Clamp01((frame - 40.0f) / 8.0f);           // голубой -> цвет кольца
+    CRGBA sq = Mix(blue, ring, tint, show);
+    CRGBA dot = blue;
+    dot.a = (uint8_t)(255 * dots);
+
+    for (int i = 0; i < 4; ++i)
+    {
+        const Key& p = EK[i][k];
+        const Key& q = EK[i][k+1];
+        float px = x + r * (p.x + (q.x - p.x) * m);
+        float py = y + r * (p.y + (q.y - p.y) * m);
+        Square(px, py, r*0.06f, r*(0.05f + 0.025f*join), p.a + (q.a - p.a) * m, sq);
+        if (dot.a)
+        {
+            float side = i < 2 ? -0.07f : 0.07f;
+            Arc(px + r*side, py - r*0.13f, r*0.02f, r*0.043f, 0, 360, dot);
+        }
+    }
+}
+
+// фара: on = включаем (волна 1 раз, лучи встают на место),
+// иначе выключаем (волна 2 раза, остаётся только полукруг); t = 0..1
+static void HeadIcon(float x, float y, float r, bool on, float t)
+{
+    const CRGBA yellow = {255, 210, 60, 255}, white = {255, 255, 255, 255};
+    CRGBA c = on ? Mix(white, yellow, Clamp01(t*2), 1.0f) : Mix(yellow, white, Clamp01((t-0.5f)*2), 1.0f);
+    Rect(x + r*0.09f, y - r*0.37f, x + r*0.23f, y + r*0.37f, c);
+    Arc(x + r*0.22f, y, r*0.23f, r*0.37f, -90, 90, c);
+    if (!on && t >= 1.0f) return;
+
+    float cycles = on ? 1.0f : 2.0f;
+    float u = on ? t : Clamp01(t / 0.8f);                       // время самой волны
+    float keep = on ? Clamp01(0.35f + t*3.0f) : 1.0f - Clamp01((t - 0.8f) / 0.2f);   // длина лучей
+    for (int i = -1; i <= 1; ++i)
+    {
+        float len = r * ((i == 0 ? 0.72f : 0.54f) - 0.05f) * keep;
+        if (len < r*0.02f) continue;
+        // лучи по очереди выстреливают вперёд и возвращаются
+        float q = u * (cycles + 0.36f) - (i + 1) * 0.18f;
+        float bump = (q > 0 && q < cycles) ? sinf((q - floorf(q)) * 3.14159f) : 0.0f;
+        float shift = r*0.16f*bump, extra = r*0.06f*bump;
+        float x1 = x - r*0.05f, yy = y + i*r*0.24f;
+        Rect(x1 - len - shift - extra, yy - r*0.055f, x1 - shift, yy + r*0.055f, c);
+    }
+}
+
 // значки на кнопках; все размеры в долях радиуса кнопки, сняты с образца
 static void ButtonIcons(bool lights, bool engine)
 {
@@ -451,18 +566,30 @@ static void ButtonIcons(bool lights, bool engine)
         Rect(x - k*0.195f, y - k*0.13f - up, x - k*0.115f, y - k*0.06f, lc);
         Rect(x + k*0.115f, y - k*0.13f - up, x + k*0.195f, y - k*(0.06f + 0.18f * LockLift()), lc);
     }
-    // двигатель
-    const CRGBA& ec = engine ? WHITE : RED;
-    x = btnX[1];
-    Arc(x, y, r*0.27f, r*0.38f, -55, 235, ec);
-    Rect(x - r*0.055f, y - r*0.38f, x + r*0.055f, y + r*0.01f, ec);
-    // фары
-    const CRGBA& fc = lights ? YELLOW : WHITE;
-    x = btnX[2];
-    for (int i = -1; i <= 1; ++i)
-        Rect(x - r*(i == 0 ? 0.72f : 0.54f), y + i*r*0.24f - r*0.055f, x - r*0.05f, y + i*r*0.24f + r*0.055f, fc);
-    Rect(x + r*0.09f, y - r*0.37f, x + r*0.23f, y + r*0.37f, fc);
-    Arc(x + r*0.22f, y, r*0.23f, r*0.37f, -90, 90, fc);
+    // двигатель: идём к нужному состоянию за 0.85 с
+    {
+        static float st = 1.0f;
+        static double last = 0.0;
+        double t = Now();
+        float dt = (float)(t - last);
+        last = t;
+        float target = engine ? 1.0f : 0.0f;
+        float step = fminf(dt, 0.05f) / 0.85f;
+        if (dt > 0.3f) st = target;                 // только что сели: без анимации
+        else if (st < target) st = fminf(st + step, target);
+        else st = fmaxf(st - step, target);
+        EngineIcon(btnX[1], y, r, st);
+    }
+    // фары: выключение 1 с, включение 0.6 с
+    {
+        static bool was = false;
+        static double since = 0.0, last = 0.0;
+        double t = Now();
+        if (t - last > 0.3) { was = lights; since = 0.0; }        // только что сели: без анимации
+        else if (lights != was) { was = lights; since = t; }
+        last = t;
+        HeadIcon(btnX[2], y, r, lights, Clamp01((float)((t - since) / (lights ? 0.6 : 1.0))));
+    }
 }
 
 static void HudDraw_hook()
@@ -663,6 +790,7 @@ static void Touch_hook(int type, int finger, int x, int y)
         }
         else if (i == 1)
         {
+            pressAt[1] = Now();
             if (engineOff == veh) { engineOff = nullptr; AT(uint8_t, V_FLAGS) |= 0x10; }
             else
             {
@@ -675,6 +803,7 @@ static void Touch_hook(int type, int finger, int x, int y)
         }
         else
         {
+            pressAt[2] = Now();
             int now = (AT(uint8_t, V_LIGHTS) >> 3) & 3;
             int next = now == 2 ? 1 : 2;
             AT(uint8_t, V_LIGHTS) = (AT(uint8_t, V_LIGHTS) & ~0x18) | (next << 3);
@@ -702,7 +831,7 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v41", "w");
+    Log("load: старт v44", "w");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
