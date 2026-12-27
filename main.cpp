@@ -30,23 +30,14 @@ static void* (*FindPlayerPed)(int);
 static void  (*Poly)(float,float,float,float,float,float,float,float,const CRGBA&);
 static void  (*RenderState)(int, void*);
 static void  (*RenderStateGet)(int, void*);
-static void  (*AsciiToGxtChar)(const char*, uint16_t*);
-static void  (*PrintString)(float, float, uint16_t*);
-static void  (*SetScale)(float);
-static void  (*SetColor)(CRGBA*);     // игра ждёт цвет по указателю
-static void  (*SetFontStyle)(uint8_t);
-static void  (*SetOrientation)(uint8_t);
-static void  (*SetProportional)(uint8_t);
-static void  (*SetEdge)(int8_t);
-static void  (*RenderFontBuffer)();
 static int*  RsGlobal;
 
 static const CRGBA BLACK = {0,0,0,255};
-static const CRGBA WHITE = {255,255,255,255}, GREY = {230,232,238,235},
+static const CRGBA WHITE = {255,255,255,255},
                    GLASS = {28,28,32,150}, RIM = {222,222,224,240}, RED = {220,30,30,255},
                    TRACK = {130,130,129,255}, YELLOW = {255,210,60,255};
 
-// журнал шагов для поиска вылета
+// журнал загрузки: по нему видно, почему мод не заработал
 #define LOG_PATH "/storage/emulated/0/Android/data/com.rockstargames.gtasa/files/speedo_log.txt"
 static void Log(const char* msg, const char* mode = "a")
 {
@@ -55,11 +46,15 @@ static void Log(const char* msg, const char* mode = "a")
     fprintf(f, "%s\n", msg);
     fclose(f);
 }
-static bool traced = false;   // первый кадр в машине уже записан
-#define STEP(msg) do { if (!traced) Log(msg); } while (0)
-
 static float btnX[3], btnY, btnR;
-static bool  visible = false;   // кнопки активны только пока нарисованы
+static double drawnAt = 0.0;    // когда кнопки рисовались в последний раз
+
+static double Now()
+{
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
 
 // кусок кольца; углы в градусах по часовой стрелке от оси X
 static void Band(float cx, float cy, float r0, float r1, float a0, float a1, int n, const CRGBA& c)
@@ -265,10 +260,6 @@ static float ShiftSpeed(void* veh, int gear, float kmh)
         for (int i = 0; i < 6; ++i) shift[i] = (real && g[i] > 10.0f) ? g[i] : DEF[i];
         lastGear = gear;
         lastKmh = kmh;
-        char info[160];
-        snprintf(info, sizeof(info), "передачи (%s): %.0f %.0f %.0f %.0f %.0f", real ? "из игры" : "запасные",
-                 shift[1], shift[2], shift[3], shift[4], shift[5]);
-        Log(info);
     }
     // если настройки не прочитались, запоминаем переключения сами
     if (!real && lastGear >= 1 && lastGear < 5 && gear == lastGear + 1 && lastKmh > 15.0f)
@@ -283,13 +274,6 @@ static float ShiftSpeed(void* veh, int gear, float kmh)
 static void* engineOff = nullptr;   // машина с заглушенным двигателем
 static float coast = 0.0f;          // наибольшая разрешённая скорость
 static double coastTime = 0.0;
-
-static double Now()
-{
-    timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec + t.tv_nsec * 1e-9;
-}
 
 static void Coast(float* v)
 {
@@ -310,30 +294,80 @@ static void Coast(float* v)
     }
 }
 
-// значки под кругом; если задан shade, все части рисуются этим цветом (обводка)
-static void Icons(float cx, float iy, float q, float R, bool lights, bool locked, bool engine, const CRGBA* shade)
+// значки под кругом, формы сняты с образца по пикселям (u = R/78);
+// если задан shade, все части рисуются этим цветом (обводка)
+static void Icons(float cx, float iy, float R, bool lights, bool locked, bool engine,
+                  const CRGBA& car, const CRGBA* shade)
 {
-    const CRGBA& w  = shade ? *shade : WHITE;
-    static const CRGBA OFF = {105,106,109,255};   // погашенные фары, как на образце
-    const CRGBA& lamp = shade ? *shade : (lights ? YELLOW : OFF);
-    const CRGBA& li = shade ? *shade : (locked ? RED : WHITE);
-    const CRGBA& ei = shade ? *shade : (engine ? WHITE : RED);
+    static const CRGBA OFF  = {100,101,103,255};   // погашенные фары и полоски
+    static const CRGBA DARK = {38,38,40,255};      // замок закрыт / двигатель заглушен
+    const CRGBA& cc    = shade ? *shade : car;
+    const CRGBA& lamp  = shade ? *shade : (lights ? WHITE : OFF);
+    const CRGBA& lines = shade ? *shade : OFF;
+    const CRGBA& li    = shade ? *shade : (locked ? DARK : WHITE);
+    const CRGBA& ei    = shade ? *shade : (engine ? WHITE : DARK);
+    float u = R / 78.0f;
+    auto Box = [&](float x, float x1, float y1, float x2, float y2, const CRGBA& c)
+    { Rect(x + x1*u, iy + y1*u, x + x2*u, iy + y2*u, c); };
 
-    float ix = cx - R*0.643f;                      // машина
-    Rect(ix - q*0.6f, iy - q*1.1f, ix + q*0.6f, iy - q*0.55f, w);
-    Rect(ix - q*1.1f, iy - q*0.55f, ix + q*1.1f, iy + q*0.1f, w);
-    ix = cx - R*0.215f;                            // фары
-    Rect(ix - q*1.1f, iy - q*0.8f, ix - q*0.1f, iy + q*0.8f, lamp);
-    for (int i = -1; i <= 1; ++i)
-        Rect(ix + q*0.15f, iy + i*q*0.68f - q*0.13f, ix + q*1.2f, iy + i*q*0.68f + q*0.13f, lights ? w : lamp);
-    ix = cx + R*0.215f;                            // замок
-    Rect(ix - q*0.65f, iy - q*0.05f, ix + q*0.65f, iy + q*0.72f, li);
-    Arc(ix, iy - q*0.2f, q*0.24f, q*0.45f, 180, 360, li);
-    Rect(ix - q*0.45f, iy - q*0.2f, ix - q*0.24f, iy, li);
-    Rect(ix + q*0.24f, iy - q*0.2f, ix + q*0.45f, iy, li);
-    ix = cx + R*0.643f;                            // двигатель
-    Arc(ix, iy, q*0.62f, q*0.82f, -55, 235, ei);
-    Rect(ix - q*0.10f, iy - q*1.05f, ix + q*0.10f, iy - q*0.1f, ei);
+    float x = cx - 51.0f*u;                        // машина: крыша трапецией и корпус
+    Poly(x - 5.2f*u, iy - 3.1f*u,  x + 5.2f*u, iy - 3.1f*u,
+         x - 4.3f*u, iy - 6.1f*u,  x + 4.3f*u, iy - 6.1f*u, cc);
+    Box(x, -8.0f, -3.1f, 8.0f, 0.9f, cc);
+
+    x = cx - 17.5f*u;                              // фары
+    Box(x, -10.5f, -6.1f, -0.5f, 5.9f, lamp);
+    for (int i = 0; i < 3; ++i)
+        Box(x, 0.5f, -4.1f + i*4.0f, 10.5f, -2.2f + i*4.0f, lines);
+
+    x = cx + 17.5f*u;                              // замок: дужка со скошенными углами
+    Box(x, -5.5f, -0.8f, 5.5f, 5.9f, li);
+    Box(x, -2.5f, -6.1f, 2.5f, -4.4f, li);
+    for (int s = -1; s <= 1; s += 2)
+    {
+        Box(x, s < 0 ? -4.5f : 2.8f, -4.6f, s < 0 ? -2.8f : 4.5f, -0.7f, li);
+        Poly(x + s*4.5f*u, iy - 4.6f*u,  x + s*2.5f*u, iy - 4.6f*u,
+             x + s*2.5f*u, iy - 6.1f*u,  x + s*2.5f*u, iy - 6.1f*u, li);
+    }
+
+    x = cx + 52.5f*u;                              // питание
+    Band(x, iy + 0.4f*u, 5.4f*u, 7.6f*u, -60, 240, 20, ei);
+    Box(x, -1.1f, -8.1f, 1.1f, -0.1f, ei);
+}
+
+// угловатые цифры под машиной, как на образце (h = 8, ширина 6.4, в долях u = R/78)
+static void SmallNumber(const char* s, float cx, float cy, float R, const CRGBA& color)
+{
+    static const float D0[] = {.3f,0, .7f,0, 1,.2f, 1,.8f, .7f,1, .3f,1, 0,.8f, 0,.2f, .3f,0};
+    static const float D1[] = {.15f,.22f, .6f,0, .6f,1};
+    static const float D2[] = {0,.2f, .3f,0, .7f,0, 1,.2f, 1,.35f, 0,1, 1,1};
+    static const float D3[] = {0,.15f, .3f,0, .75f,0, 1,.2f, 1,.32f, .7f,.5f, 1,.68f, 1,.8f, .75f,1, .3f,1, 0,.85f};
+    static const float D3M[] = {.35f,.5f, .7f,.5f};
+    static const float D4[] = {.72f,1, .72f,0, 0,.68f, 1,.68f};
+    static const float D5[] = {.95f,0, .05f,0, .05f,.45f, .7f,.45f, 1,.65f, 1,.8f, .7f,1, .25f,1, 0,.85f};
+    static const float D6[] = {.85f,0, .35f,0, 0,.3f, 0,.8f, .3f,1, .7f,1, 1,.8f, 1,.68f, .7f,.48f, 0,.52f};
+    static const float D7[] = {0,0, 1,0, .35f,1};
+    static const float D8[] = {.3f,.5f, .05f,.32f, .05f,.18f, .3f,0, .7f,0, .95f,.18f, .95f,.32f, .7f,.5f,
+                               1,.7f, 1,.82f, .7f,1, .3f,1, 0,.82f, 0,.7f, .3f,.5f, .7f,.5f};
+    static const float D9[] = {1,.48f, .3f,.52f, 0,.32f, 0,.2f, .3f,0, .7f,0, 1,.2f, 1,.7f, .65f,1, .15f,1};
+    static const float* const D[10] = {D0, D1, D2, D3, D4, D5, D6, D7, D8, D9};
+    static const int N[10] = {9, 3, 7, 11, 4, 9, 10, 3, 16, 10};
+
+    float u = R / 78.0f, w = 6.4f*u, h = 8.0f*u, step = w + 1.8f*u;
+    int len = 0;
+    while (s[len]) ++len;
+    for (int pass = 0; pass < 2; ++pass)           // сначала обводка, потом цифры
+    {
+        float x = cx - (len*step - 1.8f*u) * 0.5f;
+        for (int i = 0; i < len; ++i, x += step)
+        {
+            int d = s[i] - '0';
+            if (d < 0 || d > 9) continue;
+            Pen p = {x, cy - h*0.5f, w, h, 1.9f*u, pass ? 0.0f : u, pass ? &color : &BLACK};
+            Line(p, D[d], N[d]);
+            if (d == 3) Line(p, D3M, 2);
+        }
+    }
 }
 
 // значки на кнопках; все размеры в долях радиуса кнопки, сняты с образца
@@ -363,15 +397,10 @@ static void ButtonIcons(bool lights, bool locked, bool engine)
 
 static void HudDraw_hook()
 {
-    static bool entered = false;
-    if (!entered) Log("hud: до игры");
     HudDraw_orig();
-    if (!entered) { Log("hud: после игры"); entered = true; }
-    visible = false;
 
     void* veh = MyVehicle();
     if (!veh) return;
-    STEP("1 машина найдена");
 
     float w = (float)RsGlobal[1], h = (float)RsGlobal[2];
     float* v = (float*)((uintptr_t)veh + V_SPEED);
@@ -390,7 +419,6 @@ static void HudDraw_hook()
     bool locked = AT(int, V_DOORLOCK) == 2;
     bool lights = ((AT(uint8_t, V_LIGHTS) >> 3) & 3) == 2;
 
-    STEP("2 данные машины прочитаны");
     // запоминаем настройки графики, чтобы вернуть их другим модам
     void* oldTexture = nullptr;
     void* oldAlpha = nullptr;
@@ -399,10 +427,9 @@ static void HudDraw_hook()
     RenderState(1, nullptr);      // без текстуры
     RenderState(12, (void*)1);    // прозрачность
 
-    STEP("3 настройки рисования");
     // круг: чёрная обводка, серое кольцо, красная зона
-    float cx = w * 0.295f + h * 0.050f * 2.5f;   // над средней кнопкой
-    float cy = h * 0.71f, R = h * 0.0935f;
+    float cx = w * 0.295f - h * 0.105f;   // левее кнопок, с зазором около 1 мм от стрелок
+    float cy = h * 0.71f, R = h * 0.08976f;
     Arc(cx, cy, R*0.725f, R*1.065f, 120, 420, BLACK);
     Arc(cx, cy, R*0.78f,  R,        120, 390, TRACK);
     Arc(cx, cy, R*0.78f,  R,        390, 420, ZONE);
@@ -432,12 +459,22 @@ static void HudDraw_hook()
     Arc(cx, cy, R*0.78f, R, 120, 120 + fmaxf(1.8f, 300*shown), WHITE);
 
     // значки под кругом: сначала чёрная обводка, потом сами значки
-    float iy = cy + R*1.265f, q = R*0.11f;
-    float o = fmaxf(1.0f, R * 0.016f);
-    for (int i = 4; i < 8; ++i)
-        Icons(cx + OX[i]*o*1.4f, iy + OY[i]*o*1.4f, q, R, lights, locked, engine, &BLACK);
-    Icons(cx, iy, q, R, lights, locked, engine, nullptr);
-    STEP("4 круг нарисован");
+    float iy = cy + R*1.36f;
+
+    // машина и цифра оранжевые; после удара на время краснеют
+    static const CRGBA ORANGE = {255,188,50,255};
+    float health = AT(float, V_HEALTH);
+    static void* hurtCar = nullptr;
+    static float lastHealth = 0.0f;
+    static double hurtUntil = 0.0;
+    if (veh != hurtCar) { hurtCar = veh; hurtUntil = 0.0; }
+    else if (health < lastHealth - 5.0f) hurtUntil = now + 1.2;
+    lastHealth = health;
+    const CRGBA& carColor = now < hurtUntil ? RED : ORANGE;
+    float o = fmaxf(1.0f, R * 0.015f);
+    for (int i = 0; i < 8; ++i)
+        Icons(cx + OX[i]*o, iy + OY[i]*o, R, lights, locked, engine, carColor, &BLACK);
+    Icons(cx, iy, R, lights, locked, engine, carColor, nullptr);
     // кнопки
     btnR = h * 0.050f;
     btnY = h * 0.91f;
@@ -450,7 +487,6 @@ static void HudDraw_hook()
 
     ButtonIcons(lights, locked, engine);
 
-    STEP("5 кнопки нарисованы");
     // текст
     char buf[16];
     snprintf(buf, sizeof(buf), "%d", (int)kmh);
@@ -471,27 +507,15 @@ static void HudDraw_hook()
     CRGBA gearColor = {255, (uint8_t)(255 - 225*fade), (uint8_t)(255 - 225*fade), 255};
     Label(buf, cx, cy + R*0.60f, R*0.18f, R*0.042f, R*0.032f, gearColor);
     Label("KM/H", cx, cy + R*0.995f, R*0.15f, R*0.038f, R*0.028f, WHITE);
-    int hp = (int)(AT(float, V_HEALTH) / 10.0f);
+    int hp = (int)(health / 10.0f);
     if (hp < 0) hp = 0;
     if (hp > 100) hp = 100;
     snprintf(buf, sizeof(buf), "%d", hp);
-    Label(buf, cx - R*0.643f, cy + R*1.33f, R*0.105f, R*0.024f, R*0.024f, WHITE);
-    STEP("7 текст добавлен");
-    STEP("8 кадр готов");
-    traced = true;
+    SmallNumber(buf, cx - R*0.654f, cy + R*1.436f, R, carColor);
     RenderState(1, oldTexture);
     RenderState(12, oldAlpha);
 
-    // раз в 300 кадров отмечаем в логе, что спидометр ещё работает
-    static unsigned frames = 0;
-    if (++frames % 300 == 0)
-    {
-        char alive[64];
-        snprintf(alive, sizeof(alive), "жив: кадр %u", frames);
-        Log(alive);
-    }
-
-    visible = true;
+    drawnAt = Now();
 }
 
 // звук мотора: пока двигатель заглушен, игра не должна его проигрывать
@@ -520,14 +544,15 @@ static void DummyEngine_hook(void* audio, void* params)
 static void Touch_hook(int type, int finger, int x, int y)
 {
     Touch_orig(type, finger, x, y);
-    if (type != 2 || !visible) return;   // 2 = нажатие
+    // 2 = нажатие; в паузе и меню спидометр не рисуется, и кнопки молчат
+    if (type != 2 || Now() - drawnAt > 0.5) return;
 
     void* veh = MyVehicle();
     if (!veh) return;
 
     // ближайшая кнопка; зона нажатия заметно больше самого круга
     int i = -1;
-    float best = btnR * btnR * 2.56f;
+    float best = btnR * btnR * 4.84f;          // 2.2 радиуса
     for (int k = 0; k < 3; ++k)
     {
         float dx = x - btnX[k], dy = y - btnY;
@@ -579,7 +604,7 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v29", "w");
+    Log("load: старт v34", "w");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
@@ -590,15 +615,6 @@ ON_MOD_LOAD()
     SYM(Poly,              "_ZN9CSprite2d13Draw2DPolygonEffffffffRK5CRGBA");
     SYM(RenderState,       "_Z16RwRenderStateSet13RwRenderStatePv");
     SYM(RenderStateGet,    "_Z16RwRenderStateGet13RwRenderStatePv");
-    SYM(AsciiToGxtChar,    "_Z14AsciiToGxtCharPKcPt");
-    SYM(PrintString,       "_ZN5CFont11PrintStringEffPt");
-    SYM(SetScale,          "_ZN5CFont8SetScaleEf");
-    SYM(SetColor,          "_ZN5CFont8SetColorE5CRGBA");
-    SYM(SetFontStyle,      "_ZN5CFont12SetFontStyleEh");
-    SYM(SetOrientation,    "_ZN5CFont14SetOrientationEh");
-    SYM(SetProportional,   "_ZN5CFont15SetProportionalEh");
-    SYM(SetEdge,           "_ZN5CFont7SetEdgeEa");
-    SYM(RenderFontBuffer,  "_ZN5CFont16RenderFontBufferEv");
     SYM(RsGlobal,          "RsGlobal");
 
     if (!ok) { Log("load: функции не найдены"); return; }
