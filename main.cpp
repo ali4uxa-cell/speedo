@@ -43,7 +43,7 @@ static int*  RsGlobal;
 
 static const CRGBA BLACK = {0,0,0,255};
 static const CRGBA WHITE = {255,255,255,255}, GREY = {230,232,238,235},
-                   DARK = {20,20,30,170}, RED = {220,30,30,255},
+                   GLASS = {125,128,135,105}, RIM = {215,218,225,215}, RED = {220,30,30,255},
                    TRACK = {128,130,130,235}, YELLOW = {255,210,60,255};
 
 // журнал шагов для поиска вылета
@@ -64,7 +64,7 @@ static bool  visible = false;   // кнопки активны только по
 // кусок кольца; углы в градусах по часовой стрелке от оси X
 static void Arc(float cx, float cy, float r0, float r1, float a0, float a1, const CRGBA& c)
 {
-    int n = (int)(fabsf(a1 - a0) / 10.0f) + 1;
+    int n = (int)(fabsf(a1 - a0) / 6.0f) + 1;
     for (int i = 0; i < n; ++i)
     {
         float p = (a0 + (a1 - a0) * i / n) * 0.0174533f;
@@ -79,12 +79,23 @@ static void Rect(float x1, float y1, float x2, float y2, const CRGBA& c)
     Poly(x1, y2, x2, y2, x1, y1, x2, y1, c);
 }
 
+static float outline = 2.0f;   // толщина обводки в пикселях
+static const float OX[8] = {-1, 1, 0, 0, -0.7f, 0.7f, -0.7f, 0.7f};
+static const float OY[8] = { 0, 0,-1, 1, -0.7f,-0.7f,  0.7f, 0.7f};
+
 static void Text(const char* s, float x, float y, float scale)
 {
     uint16_t gxt[32] = {0};
     AsciiToGxtChar(s, gxt);
     SetScale(scale);
+    CRGBA black = BLACK;
+    SetColor(&black);
+    for (int i = 0; i < 8; ++i) PrintString(x + OX[i]*outline, y + OY[i]*outline, gxt);
+    RenderFontBuffer();
+    CRGBA white = WHITE;
+    SetColor(&white);
     PrintString(x, y, gxt);
+    RenderFontBuffer();
 }
 
 // машина, за рулём которой сидит игрок; иначе nullptr
@@ -188,6 +199,56 @@ static void Coast(float* v)
     }
 }
 
+// значки под кругом; если задан shade, все части рисуются этим цветом (обводка)
+static void Icons(float cx, float iy, float q, float R, bool lights, bool locked, bool engine, const CRGBA* shade)
+{
+    const CRGBA& w  = shade ? *shade : WHITE;
+    const CRGBA& lamp = shade ? *shade : (lights ? YELLOW : GREY);
+    const CRGBA& li = shade ? *shade : (locked ? RED : WHITE);
+    const CRGBA& ei = shade ? *shade : (engine ? WHITE : RED);
+
+    float ix = cx - R*0.62f;                       // машина
+    Rect(ix - q*0.6f, iy - q*1.1f, ix + q*0.6f, iy - q*0.55f, w);
+    Rect(ix - q*1.1f, iy - q*0.55f, ix + q*1.1f, iy + q*0.1f, w);
+    ix = cx - R*0.21f;                             // фары
+    Rect(ix - q*1.1f, iy - q*0.8f, ix - q*0.1f, iy + q*0.8f, lamp);
+    for (int i = -1; i <= 1; ++i)
+        Rect(ix + q*0.15f, iy + i*q*0.6f - q*0.13f, ix + q*1.1f, iy + i*q*0.6f + q*0.13f, w);
+    ix = cx + R*0.21f;                             // замок
+    Rect(ix - q*0.8f, iy - q*0.1f, ix + q*0.8f, iy + q*0.9f, li);
+    Arc(ix, iy - q*0.35f, q*0.35f, q*0.6f, 180, 360, li);
+    Rect(ix - q*0.6f, iy - q*0.35f, ix - q*0.35f, iy, li);
+    if (locked) Rect(ix + q*0.35f, iy - q*0.35f, ix + q*0.6f, iy, li);
+    ix = cx + R*0.62f;                             // двигатель
+    Arc(ix, iy, q*0.65f, q*0.95f, -55, 235, ei);
+    Rect(ix - q*0.14f, iy - q*1.2f, ix + q*0.14f, iy - q*0.1f, ei);
+}
+
+// значки на кнопках; если задан shade, рисуются этим цветом (обводка)
+static void ButtonIcons(float dx, float dy, bool lights, bool locked, bool engine, const CRGBA* shade)
+{
+    float s = btnR * 0.5f, y = btnY + dy;
+    // замок
+    const CRGBA& lc = shade ? *shade : (locked ? RED : WHITE);
+    float x = btnX[0] + dx;
+    Rect(x - s*0.7f, y - s*0.1f, x + s*0.7f, y + s*0.8f, lc);
+    Arc(x, y - s*0.25f, s*0.3f, s*0.5f, 180, 360, lc);
+    Rect(x - s*0.5f, y - s*0.25f, x - s*0.3f, y, lc);
+    if (locked) Rect(x + s*0.3f, y - s*0.25f, x + s*0.5f, y, lc);
+    // двигатель
+    const CRGBA& ec = shade ? *shade : (engine ? WHITE : RED);
+    x = btnX[1] + dx;
+    Arc(x, y, s*0.55f, s*0.78f, -55, 235, ec);
+    Rect(x - s*0.11f, y - s, x + s*0.11f, y - s*0.1f, ec);
+    // фары
+    const CRGBA& fc = shade ? *shade : (lights ? YELLOW : WHITE);
+    x = btnX[2] + dx;
+    for (int i = -1; i <= 1; ++i)
+        Rect(x - s*0.9f, y + i*s*0.45f - s*0.09f, x - s*0.1f, y + i*s*0.45f + s*0.09f, fc);
+    Arc(x + s*0.15f, y, s*0.5f, s*0.7f, -90, 90, fc);
+    Rect(x + s*0.05f, y - s*0.7f, x + s*0.22f, y + s*0.7f, fc);
+}
+
 static void HudDraw_hook()
 {
     static bool entered = false;
@@ -257,25 +318,12 @@ static void HudDraw_hook()
     // на нуле видна белая риска в начале
     Arc(cx, cy, R*0.77f, R, 121, 121 + fmaxf(2.5f, 298*shown), WHITE);
 
-    // значки под кругом: машина, фары, замок, двигатель
+    // значки под кругом: сначала чёрная обводка, потом сами значки
     float iy = cy + R*1.22f, q = R*0.11f;
-    float ix = cx - R*0.62f;
-    Rect(ix - q*0.6f, iy - q*1.1f, ix + q*0.6f, iy - q*0.55f, WHITE);
-    Rect(ix - q*1.1f, iy - q*0.55f, ix + q*1.1f, iy + q*0.1f, WHITE);
-    ix = cx - R*0.21f;
-    Rect(ix - q*1.1f, iy - q*0.8f, ix - q*0.1f, iy + q*0.8f, lights ? YELLOW : GREY);
-    for (int i = -1; i <= 1; ++i)
-        Rect(ix + q*0.15f, iy + i*q*0.6f - q*0.13f, ix + q*1.1f, iy + i*q*0.6f + q*0.13f, WHITE);
-    ix = cx + R*0.21f;
-    const CRGBA& li = locked ? RED : WHITE;
-    Rect(ix - q*0.8f, iy - q*0.1f, ix + q*0.8f, iy + q*0.9f, li);
-    Arc(ix, iy - q*0.35f, q*0.35f, q*0.6f, 180, 360, li);
-    Rect(ix - q*0.6f, iy - q*0.35f, ix - q*0.35f, iy, li);
-    if (locked) Rect(ix + q*0.35f, iy - q*0.35f, ix + q*0.6f, iy, li);
-    ix = cx + R*0.62f;
-    const CRGBA& ei = engine ? WHITE : RED;
-    Arc(ix, iy, q*0.65f, q*0.95f, -55, 235, ei);
-    Rect(ix - q*0.14f, iy - q*1.2f, ix + q*0.14f, iy - q*0.1f, ei);
+    float o = fmaxf(1.5f, h * 0.0022f);
+    for (int i = 0; i < 8; ++i)
+        Icons(cx + OX[i]*o, iy + OY[i]*o, q, R, lights, locked, engine, &BLACK);
+    Icons(cx, iy, q, R, lights, locked, engine, nullptr);
     STEP("4 круг нарисован");
     // кнопки
     btnR = h * 0.040f;
@@ -283,29 +331,14 @@ static void HudDraw_hook()
     for (int i = 0; i < 3; ++i)
     {
         btnX[i] = w * 0.295f + i * btnR * 2.75f;
-        Arc(btnX[i], btnY, 0, btnR, 0, 360, DARK);
+        Arc(btnX[i], btnY, 0,           btnR*0.90f, 0, 360, GLASS);   // прозрачно-серый круг
+        Arc(btnX[i], btnY, btnR*0.90f,  btnR,       0, 360, RIM);     // светлая обводка
+        Arc(btnX[i], btnY, btnR,        btnR*1.09f, 0, 360, BLACK);   // чёрный край
     }
 
-    float s = btnR * 0.5f;
-    // замок
-    const CRGBA& lc = locked ? RED : WHITE;
-    float x = btnX[0], y = btnY;
-    Rect(x - s*0.7f, y - s*0.1f, x + s*0.7f, y + s*0.8f, lc);
-    Arc(x, y - s*0.25f, s*0.3f, s*0.5f, 180, 360, lc);
-    Rect(x - s*0.5f, y - s*0.25f, x - s*0.3f, y, lc);
-    if (locked) Rect(x + s*0.3f, y - s*0.25f, x + s*0.5f, y, lc);
-    // двигатель
-    const CRGBA& ec = engine ? WHITE : RED;
-    x = btnX[1];
-    Arc(x, y, s*0.55f, s*0.78f, -55, 235, ec);
-    Rect(x - s*0.11f, y - s, x + s*0.11f, y - s*0.1f, ec);
-    // фары
-    const CRGBA& fc = lights ? YELLOW : WHITE;
-    x = btnX[2];
-    for (int i = -1; i <= 1; ++i)
-        Rect(x - s*0.9f, y + i*s*0.45f - s*0.09f, x - s*0.1f, y + i*s*0.45f + s*0.09f, fc);
-    Arc(x + s*0.15f, y, s*0.5f, s*0.7f, -90, 90, fc);
-    Rect(x + s*0.05f, y - s*0.7f, x + s*0.22f, y + s*0.7f, fc);
+    for (int i = 0; i < 8; ++i)
+        ButtonIcons(OX[i]*o, OY[i]*o, lights, locked, engine, &BLACK);
+    ButtonIcons(0, 0, lights, locked, engine, nullptr);
 
     STEP("5 кнопки нарисованы");
     // текст
@@ -313,9 +346,8 @@ static void HudDraw_hook()
     SetProportional(1);
     SetFontStyle(1);
     SetOrientation(0);
-    SetEdge(2);
-    CRGBA textColor = WHITE;
-    SetColor(&textColor);
+    SetEdge(0);
+    outline = fmaxf(1.5f, h * 0.0022f);
     STEP("6 шрифт настроен");
     snprintf(buf, sizeof(buf), "%d", (int)kmh);
     Text(buf, cx, cy - R*0.3f, h / 500.0f);
@@ -329,9 +361,7 @@ static void HudDraw_hook()
     if (hp > 100) hp = 100;
     snprintf(buf, sizeof(buf), "%d", hp);
     Text(buf, cx - R*0.62f, cy + R*1.22f + R*0.02f, h / 1500.0f);
-    Text("v22", cx, cy - R*1.45f, h / 1500.0f);   // метка версии
     STEP("7 текст добавлен");
-    RenderFontBuffer();
     STEP("8 кадр готов");
     traced = true;
     RenderState(1, oldTexture);
@@ -428,7 +458,7 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v22", "w");
+    Log("load: старт v24", "w");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
