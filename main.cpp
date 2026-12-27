@@ -208,6 +208,9 @@ static void HudDraw_hook()
     if (!engine)
     {
         Coast((float*)((uintptr_t)veh + V_SPEED));
+        // скорость берём уже после остановки, мелкое дрожание не показываем
+        kmh = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]) * 180.0f;
+        if (kmh < 2.0f) { kmh = 0.0f; v[0] = 0.0f; v[1] = 0.0f; }
         AT(uint8_t, V_FLAGS) &= ~0x10;
     }
     bool locked = AT(int, V_DOORLOCK) == 2;
@@ -225,8 +228,17 @@ static void HudDraw_hook()
     Arc(cx, cy, R*0.77f, R,       388, 419, RED);
     // полоска как тахометр: на каждой передаче доходит до красного поля
     float part = fminf(kmh / ShiftSpeed(veh, gear, kmh) * 0.95f, 1.0f);
+    // стрелка тахометра не прыгает: при переключении плавно откатывается
+    static float shown = 0.0f;
+    static double shownTime = 0.0;
+    double now = Now();
+    float dt = (float)(now - shownTime);
+    shownTime = now;
+    if (dt > 0.05f) dt = 0.05f;
+    float rate = part < shown ? 6.0f : 18.0f;   // вниз медленнее, чем вверх
+    shown += (part - shown) * (1.0f - expf(-dt * rate));
     // на нуле видна белая риска в начале
-    Arc(cx, cy, R*0.77f, R, 121, 121 + fmaxf(2.5f, 298*part), WHITE);
+    Arc(cx, cy, R*0.77f, R, 121, 121 + fmaxf(2.5f, 298*shown), WHITE);
 
     // значки под кругом: машина, фары, замок, двигатель
     float iy = cy + R*1.22f, q = R*0.11f;
@@ -300,13 +312,36 @@ static void HudDraw_hook()
     if (hp > 100) hp = 100;
     snprintf(buf, sizeof(buf), "%d", hp);
     Text(buf, cx - R*0.62f, cy + R*1.22f + R*0.02f, h / 1500.0f);
-    Text("v16", cx, cy - R*1.45f, h / 1500.0f);   // метка версии
+    Text("v19", cx, cy - R*1.45f, h / 1500.0f);   // метка версии
     STEP("7 текст добавлен");
     RenderFontBuffer();
     STEP("8 кадр готов");
     traced = true;
 
     visible = true;
+}
+
+// звук мотора: пока двигатель заглушен, игра не должна его проигрывать
+static void (*CancelEngineSound)(void*, short);
+static void (*PlayerEngine_orig)(void*, void*);
+static void (*DummyEngine_orig)(void*, void*);
+
+static bool Muted(void* audio)
+{
+    // звуковой блок лежит внутри самой машины
+    if (!engineOff || (uintptr_t)audio - (uintptr_t)engineOff >= 0x600) return false;
+    for (short i = 0; i < 12; ++i) CancelEngineSound(audio, i);
+    return true;
+}
+
+static void PlayerEngine_hook(void* audio, void* params)
+{
+    if (!Muted(audio)) PlayerEngine_orig(audio, params);
+}
+
+static void DummyEngine_hook(void* audio, void* params)
+{
+    if (!Muted(audio)) DummyEngine_orig(audio, params);
 }
 
 static void Touch_hook(int type, int finger, int x, int y)
@@ -351,6 +386,8 @@ static void Touch_hook(int type, int finger, int x, int y)
 #define ADDR_HUD_DRAW   0x43A3FC   // сама CHud::Draw
 #define SLOT_HUD_DRAW   0x6737EC   // ячейка с её адресом
 #define SLOT_TOUCH      0x675DE4   // ячейка с адресом AND_TouchEvent
+#define SLOT_PLAYER_ENGINE 0x670948   // звук мотора машины игрока
+#define SLOT_DUMMY_ENGINE  0x67179C   // звук мотора без водителя
 static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 {
     uintptr_t page = slot & ~(uintptr_t)0xFFF;
@@ -363,7 +400,7 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v16", "w");
+    Log("load: старт v19", "w");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
@@ -404,5 +441,10 @@ ON_MOD_LOAD()
     }
     if (!HookSlot(base + SLOT_TOUCH, (void*)Touch_hook, (void**)&Touch_orig))
         Log("load: кнопки не подключены");
+    *(uintptr_t*)&CancelEngineSound = aml->GetSym(game, "_ZN21CAEVehicleAudioEntity24CancelVehicleEngineSoundEs");
+    if (!CancelEngineSound ||
+        !HookSlot(base + SLOT_PLAYER_ENGINE, (void*)PlayerEngine_hook, (void**)&PlayerEngine_orig) ||
+        !HookSlot(base + SLOT_DUMMY_ENGINE, (void*)DummyEngine_hook, (void**)&DummyEngine_orig))
+        Log("load: звук не подключен");
     Log("load: готово");
 }
