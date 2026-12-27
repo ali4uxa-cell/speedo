@@ -93,6 +93,40 @@ static const float OY[8] = { 0, 0,-1, 1, -0.7f,-0.7f,  0.7f, 0.7f};
 // ---------- свои буквы и цифры, как на образце ----------
 struct Pen { float x, y, w, h, t, grow; const CRGBA* c; };   // коробка буквы и толщина штриха
 
+// полоса для глитча: рисуется только часть между clipTop и clipBot, сдвинутая на clipDx
+static float clipTop = -1e9f, clipBot = 1e9f, clipDx = 0.0f;
+
+struct Pt { float x, y; };
+
+static int Cut(const Pt* in, int n, Pt* out, float edge, float side)
+{
+    int m = 0;
+    for (int i = 0; i < n; ++i)
+    {
+        Pt a = in[i], b = in[(i + 1) % n];
+        float da = (a.y - edge) * side, db = (b.y - edge) * side;
+        if (da >= 0) out[m++] = a;
+        if ((da >= 0) != (db >= 0))
+        {
+            float t = da / (da - db);
+            out[m++] = {a.x + (b.x - a.x) * t, edge};
+        }
+    }
+    return m;
+}
+
+// четырёхугольник штриха, точки по кругу: a, b, c, d
+static void Quad(Pt a, Pt b, Pt c, Pt d, const CRGBA& col)
+{
+    if (clipTop < -1e8f) { Poly(a.x,a.y, b.x,b.y, d.x,d.y, c.x,c.y, col); return; }
+    Pt q[4] = {a, b, c, d}, t[8], r[12];
+    int n = Cut(q, 4, t, clipTop, 1.0f);
+    n = Cut(t, n, r, clipBot, -1.0f);
+    for (int i = 1; i + 1 < n; ++i)
+        Poly(r[0].x + clipDx, r[0].y,  r[i].x + clipDx, r[i].y,
+             r[i+1].x + clipDx, r[i+1].y,  r[i+1].x + clipDx, r[i+1].y, col);
+}
+
 // ломаная в долях коробки: пары x,y от 0 до 1; не больше 20 точек.
 // Углы сводятся «на ус», поэтому нет ни щелей, ни зубцов
 static void Line(const Pen& p, const float* v, int n)
@@ -135,8 +169,8 @@ static void Line(const Pen& p, const float* v, int n)
         }
     }
     for (int i = 0; i + 1 < n; ++i)
-        Poly(x[i]+ox[i], y[i]+oy[i], x[i+1]+ox[i+1], y[i+1]+oy[i+1],
-             x[i]-ox[i], y[i]-oy[i], x[i+1]-ox[i+1], y[i+1]-oy[i+1], *p.c);
+        Quad({x[i]+ox[i], y[i]+oy[i]}, {x[i+1]+ox[i+1], y[i+1]+oy[i+1]},
+             {x[i+1]-ox[i+1], y[i+1]-oy[i+1]}, {x[i]-ox[i], y[i]-oy[i]}, *p.c);
 }
 
 // дуга овала с центром (cx,cy) и радиусами (rx,ry) в долях коробки
@@ -168,6 +202,7 @@ static void Glyph(const Pen& p, char ch)
     case '9': Oval(p, .5f,.31f,.5f,.31f, 0,360); L(.9f,.45f, .22f,1); break;
     case 'N': L(0,1, 0,0, 1,1, 1,0); break;
     case 'R': L(0,1, 0,0, .55f,0); Oval(p, .55f,.27f,.45f,.27f, 270,450); L(.55f,.54f, 0,.54f); L(.5f,.54f, 1,1); break;
+    case 'S': Oval(p, .5f,.26f,.47f,.26f, 340,90); Oval(p, .5f,.74f,.5f,.26f, 270,520); break;
     case 'K': L(0,0, 0,1); L(.95f,0, 0,.6f); L(.32f,.4f, 1,1); break;
     case 'M': L(0,1, .08f,0, .5f,.72f, .92f,0, 1,1); break;
     case '/': L(0,1, 1,0); break;
@@ -202,6 +237,41 @@ static void Label(const char* s, float cx, float cy, float h, float t, float o, 
             x += p.w + gap;
         }
     }
+}
+
+// треснутое число: полоски разъезжаются рывками; k от 1 (сразу после удара) до 0
+static void GlitchLabel(const char* str, float cx, float cy, float h, float t, float o,
+                        const CRGBA& color, float k, double now)
+{
+    float top = cy - h*0.5f - o - 2.0f;
+    float part = (h + 2.0f*o + 4.0f) / 5.0f;
+    float gap = fmaxf(1.0f, h * 0.035f) * k;          // щель-трещина
+    unsigned frame = (unsigned)(now * 18.0);           // новый рывок 18 раз в секунду
+    for (int i = 0; i < 5; ++i)
+    {
+        unsigned n = (frame * 5u + i + 1u) * 2654435761u;
+        float rnd = ((n >> 16) & 255) / 127.5f - 1.0f;   // от -1 до 1
+        clipTop = top + i*part + gap*0.5f;
+        clipBot = top + (i + 1)*part - gap*0.5f;
+        clipDx = rnd * h * 0.22f * k;
+        Label(str, cx, cy, h, t, o, color);
+    }
+    clipTop = -1e9f; clipBot = 1e9f; clipDx = 0.0f;
+}
+
+// последнее, что было на экране: нужно, чтобы показать удар после вылета с мотоцикла
+static double hitUntil = 0.0, seenTime = 0.0;
+static float  seenKmh = 0.0f, seenX = 0.0f, seenY = 0.0f, seenR = 0.0f;
+
+static float Clamp01(float);
+
+static void HitNumber(int kmh, float cx, float cy, float R, double now)
+{
+    static const CRGBA HIT = {255, 150, 30, 255};
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d", (int)(kmh / 3.6f));     // на экране метры в секунду
+    float k = Clamp01((float)((hitUntil - now) / 0.8));
+    GlitchLabel(buf, cx, cy - R*0.085f, R*0.378f, R*0.085f, R*0.045f, HIT, k, now);
 }
 
 // машина, за рулём которой сидит игрок; иначе nullptr
@@ -338,10 +408,9 @@ static void Coast(float* v)
 // анимация замка: 0 - закрыт, 1 - открыт
 static float lockT = 0.0f;
 
-static float LockLift()     // дужка чуть проскакивает конечную точку и возвращается
+static float LockLift()     // дужка поднимается плавно
 {
-    float t = lockT - 1.0f;
-    return 1.0f + 2.70158f*t*t*t + 1.70158f*t*t;
+    return lockT * lockT * (3.0f - 2.0f * lockT);
 }
 
 static CRGBA LockColor()    // закрытый красный, открытый белый
@@ -351,9 +420,30 @@ static CRGBA LockColor()    // закрытый красный, открытый
              (uint8_t)(RED.b + (WHITE.b - RED.b) * lockT), 255 };
 }
 
+// положение анимации двигателя и фар (0..1), общее для кнопок и мини значков
+static float es = 1.0f, ls = 0.0f;
+
+static void Animate(bool lights, bool engine)
+{
+    // двигатель и фары идут к нужному состоянию за 0.3 с
+    static double last = 0.0;
+    double t = Now();
+    float dt = (float)(t - last);
+    last = t;
+    float et = engine ? 1.0f : 0.0f, lt = lights ? 1.0f : 0.0f;
+    if (dt > 0.3f) { es = et; ls = lt; }          // только что сели: без анимации
+    float step = fminf(dt, 0.05f) / 0.3f;
+    es = es < et ? fminf(es + step, et) : fmaxf(es - step, et);
+    ls = ls < lt ? fminf(ls + step, lt) : fmaxf(ls - step, lt);
+}
+
 // значки под кругом, формы сняты с образца по пикселям (u = R/78);
 // если задан shade, все части рисуются этим цветом (обводка)
-static void Icons(float cx, float iy, float R, bool lights, bool engine,
+static float Smooth(float);
+
+static CRGBA Mix(const CRGBA&, const CRGBA&, float, float);
+
+static void Icons(float cx, float iy, float R, bool lights,
                   const CRGBA& car, const CRGBA* shade)
 {
     static const CRGBA OFF  = {100,101,103,255};   // погашенные фары и полоски
@@ -362,7 +452,8 @@ static void Icons(float cx, float iy, float R, bool lights, bool engine,
     const CRGBA& lamp  = shade ? *shade : (lights ? WHITE : OFF);
     const CRGBA& lines = shade ? *shade : OFF;
     const CRGBA  li    = shade ? *shade : LockColor();
-    const CRGBA& ei    = shade ? *shade : (engine ? WHITE : DARK);
+    const float  e     = Smooth(es);
+    const CRGBA  ei    = shade ? *shade : Mix(DARK, WHITE, e, 1.0f);
     float u = R / 78.0f;
     auto Box = [&](float x, float x1, float y1, float x2, float y2, const CRGBA& c)
     { Rect(x + x1*u, iy + y1*u, x + x2*u, iy + y2*u, c); };
@@ -391,7 +482,7 @@ static void Icons(float cx, float iy, float R, bool lights, bool engine,
 
     x = cx + 52.5f*u;                              // питание
     Band(x, iy + 0.4f*u, 5.4f*u, 7.6f*u, -60, 240, 20, ei);
-    Box(x, -1.1f, -8.1f, 1.1f, -0.1f, ei);
+    if (e > 0.02f) Box(x, -1.1f, -0.1f - 8.0f*e, 1.1f, -0.1f, ei);   // палочка растёт, как на кнопке
 }
 
 // угловатые цифры под машиной, как на образце (h = 8, ширина 6.4, в долях u = R/78)
@@ -429,38 +520,7 @@ static void SmallNumber(const char* s, float cx, float cy, float R, const CRGBA&
     }
 }
 
-// анимация нажатия двигателя [1] и фар [2]
-static double pressAt[3] = {0.0, 0.0, 0.0};
-static const float PRESS_TIME = 0.35f;   // секунды
-
-// 0 в момент нажатия, 1 когда анимация закончилась
-static float PressT(int i)
-{
-    float t = (float)((Now() - pressAt[i]) / PRESS_TIME);
-    return t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
-}
-
-// вспышка ободка вокруг кнопки
-static void Glow(float x, float y, float r, float pulse, const CRGBA& c)
-{
-    if (pulse <= 0.01f) return;
-    CRGBA glow = c;
-    glow.a = (uint8_t)(255 * pulse);
-    Arc(x, y, r*0.90f, r*(1.0f + 0.08f*pulse), 0, 360, glow);
-}
-
-// ---------- анимация двигателя по образцу (вариант 2) ----------
-// s: 0 = заглушен, 1 = заведён. Квадратики прилетают снизу и складываются в палочку,
-// при выключении всё идёт в обратную сторону
-struct Key { float x, y, a; };
-static const float EF[12] = {33,35,38,40,42,43,45,47,49,51,54,59};
-static const Key EK[4][12] = {
-    {{-0.43f,0.72f,-25}, {-0.43f,0.62f,-22}, {-0.45f,0.57f,-20}, {-0.42f,0.43f,-15}, {-0.37f,0.25f,-5}, {-0.35f,0.15f,0}, {-0.31f,-0.12f,20}, {-0.25f,-0.25f,35}, {-0.17f,-0.34f,35}, {-0.08f,-0.38f,15}, {0.00f,-0.40f,0}, {0.00f,-0.40f,0}},
-    {{-0.20f,0.70f,-30}, {-0.20f,0.60f,-25}, {-0.24f,0.46f,-20}, {-0.22f,0.32f,-10}, {-0.17f,0.20f,10}, {-0.15f,0.13f,20}, {-0.10f,-0.02f,40}, {-0.08f,-0.07f,30}, {-0.04f,-0.10f,15}, {-0.01f,-0.12f,5}, {0.00f,-0.11f,0}, {0.00f,-0.11f,0}},
-    {{0.25f,0.68f,30}, {0.25f,0.57f,25}, {0.19f,0.43f,15}, {0.18f,0.32f,5}, {0.18f,0.21f,-15}, {0.17f,0.17f,-25}, {0.11f,0.07f,-35}, {0.04f,0.05f,-20}, {0.02f,0.04f,-10}, {0.01f,0.03f,-5}, {0.00f,0.03f,0}, {0.00f,0.03f,0}},
-    {{0.43f,0.72f,25}, {0.43f,0.63f,22}, {0.39f,0.51f,18}, {0.39f,0.37f,10}, {0.40f,0.20f,0}, {0.39f,0.12f,-10}, {0.27f,-0.09f,-30}, {0.22f,-0.21f,-30}, {0.11f,-0.24f,-15}, {0.06f,-0.26f,-8}, {0.00f,-0.26f,0}, {0.00f,-0.26f,0}}
-};
-
+// ---------- минималистичная анимация: элементы вырастают на месте ----------
 static float Clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
 
 static CRGBA Mix(const CRGBA& a, const CRGBA& b, float t, float alpha)
@@ -473,123 +533,193 @@ static CRGBA Mix(const CRGBA& a, const CRGBA& b, float t, float alpha)
     return c;
 }
 
-static void Square(float cx, float cy, float hw, float hh, float deg, const CRGBA& c)
-{
-    float a = deg * 0.0174533f, cs = cosf(a), sn = sinf(a);
-    float ax = cs*hw, ay = sn*hw, bx = -sn*hh, by = cs*hh;
-    Poly(cx - ax + bx, cy - ay + by,  cx + ax + bx, cy + ay + by,
-         cx - ax - bx, cy - ay - by,  cx + ax - bx, cy + ay - by, c);
-}
+static float Smooth(float t) { return t * t * (3.0f - 2.0f * t); }
 
+// s: 0 = заглушен, 1 = заведён; палочка вырастает вверх
 static void EngineIcon(float x, float y, float r, float s)
 {
-    const CRGBA off = {200, 12, 30, 255}, on = {255, 255, 255, 255}, blue = {130, 160, 176, 255};
-    float frame = 33.0f + 26.0f * s;
-    float warm = Clamp01((frame - 41.0f) / 17.0f);          // красный -> белый
-    CRGBA ring = Mix(off, on, warm, 1.0f);
-    Arc(x, y, r*0.27f, r*0.38f, -52, 232, ring);
+    const CRGBA off = {200, 12, 30, 255};
+    CRGBA c = Mix(off, WHITE, s, 1.0f);
+    Arc(x, y, r*0.27f, r*0.38f, -52, 232, c);
+    if (s > 0.02f) Rect(x - r*0.06f, y + r*(0.04f - 0.44f*s), x + r*0.06f, y + r*0.04f, c);
+}
 
-    if (s >= 0.999f) { Rect(x - r*0.06f, y - r*0.40f, x + r*0.06f, y + r*0.04f, on); return; }
-    if (s <= 0.001f) return;
+// s: 0 = выключены, 1 = включены; лучи вырастают из фары
+static void HeadIcon(float x, float y, float r, float s)
+{
+    CRGBA c = Mix(WHITE, YELLOW, s, 1.0f);
+    Rect(x + r*0.09f, y - r*0.37f, x + r*0.23f, y + r*0.37f, c);
+    Arc(x + r*0.22f, y, r*0.23f, r*0.37f, -90, 90, c);
+    for (int i = -1; i <= 1; ++i)
+    {
+        float len = r * ((i == 0 ? 0.72f : 0.54f) - 0.05f) * s;
+        if (len < r*0.02f) continue;
+        float x1 = x - r*0.05f, yy = y + i*r*0.24f;
+        Rect(x1 - len, yy - r*0.055f, x1, yy + r*0.055f, c);
+    }
+}
 
-    int k = 0;
-    while (k < 10 && frame > EF[k+1]) ++k;
-    float m = Clamp01((frame - EF[k]) / (EF[k+1] - EF[k]));
-    float show = Clamp01((frame - 33.0f) / 7.0f);           // проявляются при вылете
-    float dots = show * Clamp01((49.0f - frame) / 4.0f);    // кружки гаснут раньше
-    float join = Clamp01((frame - 55.0f) / 3.0f);           // квадратики смыкаются
-    float tint = Clamp01((frame - 40.0f) / 8.0f);           // голубой -> цвет кольца
-    CRGBA sq = Mix(blue, ring, tint, show);
-    CRGBA dot = blue;
-    dot.a = (uint8_t)(255 * dots);
+// значки на кнопках; все размеры в долях радиуса кнопки
+static void ButtonIcons()
+{
+    float r = btnR, y = btnY;
+    {
+        const CRGBA lc = LockColor();
+        float x = btnX[0], lift = LockLift();
+        float up = r*0.17f * lift;
+        Rect(x - r*0.29f, y - r*0.07f, x + r*0.29f, y + r*0.31f, lc);
+        Arc(x, y - r*0.13f - up, r*0.115f, r*0.195f, 180, 360, lc);
+        Rect(x - r*0.195f, y - r*0.13f - up, x - r*0.115f, y - r*0.06f, lc);
+        Rect(x + r*0.115f, y - r*0.13f - up, x + r*0.195f, y - r*(0.06f + 0.18f*lift), lc);
+    }
+    EngineIcon(btnX[1], y, r, Smooth(es));
+    HeadIcon(btnX[2], y, r, Smooth(ls));
+}
 
+// ---------- поворотники и аварийка ----------
+// игра своих поворотников не имеет: огни рисуются её же «коронами» по углам техники
+static void  (*Corona)(unsigned, void*, unsigned char, unsigned char, unsigned char, unsigned char,
+                       const float*, float, float, void*, unsigned char, unsigned char, unsigned char,
+                       unsigned char, float, bool, float, bool, float, bool, bool);
+static void** CoronaTex;
+static float* (*GetColModel)(void*);     // в начале модели столкновений лежит габаритная коробка
+
+static void*   sigCar = nullptr;
+static int16_t sigModel = 0;
+static int     sigMode = 0;              // 0 выкл, 1 левый, 2 правый, 3 аварийка
+static double  sigStart = 0.0;
+static float   sigX[3], sigY[3], sigR[3];   // кнопки: левый, правый, аварийка
+
+// щелчки берём из звуков меню самой игры
+#define SND_TICK 4          // номер звука; если щелчок не тот, менять здесь
+static void (*FrontSound)(void*, int, float, float);
+static void*  Audio;
+
+// один цикл 0.75 с: плавно загорается, держится, плавно гаснет, пауза
+static float Phase() { return (float)fmod(Now() - sigStart, 0.75); }
+static float Ease(float v) { v = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); return v * v * (3.0f - 2.0f * v); }
+static float Fade()     // яркость 0..1
+{
+    float t = Phase();
+    return Ease(t / 0.12f) * (1.0f - Ease((t - 0.45f) / 0.15f));
+}
+static bool  Lit()   { return Phase() < 0.52f; }      // для щелчков
+
+// "тик" при загорании и чуть ниже "так" при гашении
+static void ClickSound()
+{
+    static bool was = false;
+    bool lit = sigMode != 0 && Lit();
+    if (sigMode && lit != was && FrontSound) FrontSound(Audio, SND_TICK, 0.0f, lit ? 1.0f : 0.8f);
+    was = lit;
+}
+
+static void Lamps(void* mine)
+{
+    if (mine && mine != sigCar)          // пересел в другую технику: всё выключено
+    {
+        sigCar = mine;
+        sigModel = *(int16_t*)((uintptr_t)mine + 0x26);
+        sigMode = 0;
+    }
+    if (!sigMode || !sigCar) return;
+    // после выхода остаётся мигать только аварийка
+    if (!mine && sigMode != 3) { sigMode = 0; return; }
+    int16_t model = 0;
+    if (!SafeRead((uintptr_t)sigCar + 0x26, &model, 2) || model != sigModel) { sigMode = 0; return; }
+    if (mine) ClickSound();                 // щёлкает, пока сидишь внутри
+    if (!Corona || !CoronaTex || !CoronaTex[0]) return;
+
+    float box[6] = {-0.9f, -2.2f, -0.4f, 0.9f, 2.2f, 0.8f};     // запасные размеры
+    float got[6];
+    float* col = GetColModel ? GetColModel(sigCar) : nullptr;
+    if (col && SafeRead((uintptr_t)col, got, sizeof(got)) &&
+        got[3] > 0.1f && got[3] < 5.0f && got[4] > 0.3f && got[4] < 12.0f && got[1] < -0.3f)
+        for (int i = 0; i < 6; ++i) box[i] = got[i];
+
+    float k = Fade();
+    if (k <= 0.01f) return;
+    float x = fmaxf(box[3] * 0.85f, 0.22f);
+    float size = box[3] < 0.6f ? 0.18f : 0.3f;                  // у мотоцикла огни меньше
     for (int i = 0; i < 4; ++i)
     {
-        const Key& p = EK[i][k];
-        const Key& q = EK[i][k+1];
-        float px = x + r * (p.x + (q.x - p.x) * m);
-        float py = y + r * (p.y + (q.y - p.y) * m);
-        Square(px, py, r*0.06f, r*(0.05f + 0.025f*join), p.a + (q.a - p.a) * m, sq);
-        if (dot.a)
+        bool left = (i & 1) == 0;
+        if (sigMode == 1 && !left) continue;
+        if (sigMode == 2 && left) continue;
+        float pos[3] = { left ? -x : x, i < 2 ? box[4] * 0.95f : box[1] * 0.95f, 0.0f };
+        Corona(0x53500000u + i, sigCar, 255, 140, 0, (unsigned char)(255 * k), pos, size, 150.0f,
+               CoronaTex[0], 0, 0, 0, 0, 0.0f, false, 1.5f, false, 15.0f, false, false);
+    }
+}
+
+static void SignalButtons(float w, float h, float cx)
+{
+    float mid = w * 0.295f - h * 0.145f;
+    sigX[0] = mid;                 sigY[0] = h * 0.795f; sigR[0] = h * 0.034f;   // над замком
+    sigX[1] = mid + h * 0.25f;     sigY[1] = h * 0.795f; sigR[1] = h * 0.034f;   // над фарами
+    sigX[2] = cx;                  sigY[2] = h * 0.799f; sigR[2] = h * 0.018f;   // аварийка внизу круга, под передачей
+    float fade = Fade();
+    float fill = Ease(Phase() / 0.36f);          // сколько стрелки уже заполнено
+    for (int i = 0; i < 3; ++i)
+    {
+        float x = sigX[i], y = sigY[i], r = sigR[i];
+        if (i < 2) Arc(x, y, r*0.90f, r, 0, 360, BLACK);      // как у кнопок руля: тонкое чёрное кольцо
+        else
         {
-            float side = i < 2 ? -0.07f : 0.07f;
-            Arc(px + r*side, py - r*0.13f, r*0.02f, r*0.043f, 0, 360, dot);
+            Arc(x, y, 0,        r*0.925f, 0, 360, GLASS);
+            Arc(x, y, r*0.925f, r,        0, 360, RIM);
+        }
+        bool on = i == 2 ? sigMode == 3 : (sigMode == i + 1 || sigMode == 3);
+        if (i < 2)
+        {
+            // выключен: стрелка целая; поворотник: плавно заполняется от хвоста к острию; аварийка: вся
+            float part = (on && sigMode != 3) ? fill : 1.0f;
+            float alpha = !on ? 1.0f : (sigMode == 3 ? fade : 1.0f - Ease((Phase() - 0.45f) / 0.15f));
+            if (part <= 0.01f || alpha <= 0.01f) continue;
+            CRGBA body = YELLOW, edge = BLACK;
+            body.a = (uint8_t)(255 * alpha);
+            edge.a = (uint8_t)(255 * alpha * alpha);
+            float d = i == 0 ? -1.0f : 1.0f, o = fmaxf(1.0f, r*0.055f);
+            float front = -0.46f + 1.02f * part;          // докуда дошла заливка, в долях радиуса
+            for (int p = 0; p <= 8; ++p)          // 8 раз чёрным со сдвигом, потом сама стрелка
+            {
+                const CRGBA& col = p < 8 ? edge : body;
+                float ax = x + (p < 8 ? OX[p]*o : 0.0f), ay = y + (p < 8 ? OY[p]*o : 0.0f);
+                float tail = ax - d*r*0.46f, mid = ax + d*r*0.02f;
+                float end = ax + d*r*fminf(front, 0.02f);
+                Rect(fminf(tail, end), ay - r*0.11f, fmaxf(tail, end), ay + r*0.11f, col);
+                if (front > 0.02f)                // наконечник, обрезанный по краю заливки
+                {
+                    float cut = ax + d*r*front;
+                    float hh = r*0.34f * (0.56f - front) / 0.54f;
+                    Poly(mid, ay - r*0.34f,  cut, ay - hh,  mid, ay + r*0.34f,  cut, ay + hh, col);
+                }
+            }
+        }
+        else                                       // треугольник аварийки плавно мигает
+        {
+            CRGBA c = on ? YELLOW : RED;
+            if (on) c.a = (uint8_t)(255 * fade);
+            if (c.a < 3) continue;
+            static const float TRI[] = {.5f,0, 1,1, 0,1, .5f,0};
+            Pen p = {x - r*0.55f, y - r*0.55f, r*1.1f, r*0.95f, r*0.15f, 0.0f, &c};
+            Line(p, TRI, 4);
         }
     }
 }
 
-// фара: on = включаем (волна 1 раз, лучи встают на место),
-// иначе выключаем (волна 2 раза, остаётся только полукруг); t = 0..1
-static void HeadIcon(float x, float y, float r, bool on, float t)
+// true, если нажатие пришлось на поворотник или аварийку
+static bool SignalTouch(float x, float y)
 {
-    const CRGBA yellow = {255, 210, 60, 255}, white = {255, 255, 255, 255};
-    CRGBA c = on ? Mix(white, yellow, Clamp01(t*2), 1.0f) : Mix(yellow, white, Clamp01((t-0.5f)*2), 1.0f);
-    Rect(x + r*0.09f, y - r*0.37f, x + r*0.23f, y + r*0.37f, c);
-    Arc(x + r*0.22f, y, r*0.23f, r*0.37f, -90, 90, c);
-    if (!on && t >= 1.0f) return;
-
-    float cycles = on ? 1.0f : 2.0f;
-    float u = on ? t : Clamp01(t / 0.8f);                       // время самой волны
-    float keep = on ? Clamp01(0.35f + t*3.0f) : 1.0f - Clamp01((t - 0.8f) / 0.2f);   // длина лучей
-    for (int i = -1; i <= 1; ++i)
+    for (int i = 0; i < 3; ++i)
     {
-        float len = r * ((i == 0 ? 0.72f : 0.54f) - 0.05f) * keep;
-        if (len < r*0.02f) continue;
-        // лучи по очереди выстреливают вперёд и возвращаются
-        float q = u * (cycles + 0.36f) - (i + 1) * 0.18f;
-        float bump = (q > 0 && q < cycles) ? sinf((q - floorf(q)) * 3.14159f) : 0.0f;
-        float shift = r*0.16f*bump, extra = r*0.06f*bump;
-        float x1 = x - r*0.05f, yy = y + i*r*0.24f;
-        Rect(x1 - len - shift - extra, yy - r*0.055f, x1 - shift, yy + r*0.055f, c);
+        float dx = x - sigX[i], dy = y - sigY[i];
+        if (dx*dx + dy*dy > sigR[i]*sigR[i]*(i == 2 ? 4.0f : 1.8f)) continue;   // маленькой кнопке зона побольше
+        sigMode = sigMode == i + 1 ? 0 : i + 1;     // повторное нажатие выключает
+        sigStart = Now();
+        return true;
     }
-}
-
-// значки на кнопках; все размеры в долях радиуса кнопки, сняты с образца
-static void ButtonIcons(bool lights, bool engine)
-{
-    float r = btnR, y = btnY;
-    // замок: пока открывается или закрывается, значок увеличивается, а ободок вспыхивает
-    const CRGBA lc = LockColor();
-    float x = btnX[0];
-    float pulse = sinf(lockT * 3.14159f);                 // 0 в покое, 1 на середине
-    if (pulse > 0.01f)
-    {
-        CRGBA glow = lc;
-        glow.a = (uint8_t)(255 * pulse);
-        Arc(x, y, r*0.90f, r*(1.0f + 0.08f*pulse), 0, 360, glow);
-    }
-    {
-        float k = r * (1.0f + 0.30f*pulse);
-        float up = k*0.17f * LockLift();
-        Rect(x - k*0.29f, y - k*0.07f, x + k*0.29f, y + k*0.31f, lc);
-        Arc(x, y - k*0.13f - up, k*0.115f, k*0.195f, 180, 360, lc);
-        Rect(x - k*0.195f, y - k*0.13f - up, x - k*0.115f, y - k*0.06f, lc);
-        Rect(x + k*0.115f, y - k*0.13f - up, x + k*0.195f, y - k*(0.06f + 0.18f * LockLift()), lc);
-    }
-    // двигатель: идём к нужному состоянию за 0.85 с
-    {
-        static float st = 1.0f;
-        static double last = 0.0;
-        double t = Now();
-        float dt = (float)(t - last);
-        last = t;
-        float target = engine ? 1.0f : 0.0f;
-        float step = fminf(dt, 0.05f) / 0.85f;
-        if (dt > 0.3f) st = target;                 // только что сели: без анимации
-        else if (st < target) st = fminf(st + step, target);
-        else st = fmaxf(st - step, target);
-        EngineIcon(btnX[1], y, r, st);
-    }
-    // фары: выключение 1 с, включение 0.6 с
-    {
-        static bool was = false;
-        static double since = 0.0, last = 0.0;
-        double t = Now();
-        if (t - last > 0.3) { was = lights; since = 0.0; }        // только что сели: без анимации
-        else if (lights != was) { was = lights; since = t; }
-        last = t;
-        HeadIcon(btnX[2], y, r, lights, Clamp01((float)((t - since) / (lights ? 0.6 : 1.0))));
-    }
+    return false;
 }
 
 static void HudDraw_hook()
@@ -598,7 +728,28 @@ static void HudDraw_hook()
 
     void* veh = MyVehicle();
     UpdateLock(veh);
-    if (!veh) return;
+    Lamps(veh);
+    if (!veh)
+    {
+        double t = Now();
+        // пропал из транспорта на ходу: слетел с мотоцикла
+        if (seenKmh > 25.0f && t - seenTime < 0.3) hitUntil = t + 0.8;
+        if (t < hitUntil && seenR > 0.0f)
+        {
+            // те же настройки графики, что и у спидометра, иначе число рисуется с чужой текстурой
+            void* tex = nullptr;
+            void* alpha = nullptr;
+            RenderStateGet(1, &tex);
+            RenderStateGet(12, &alpha);
+            RenderState(1, nullptr);
+            RenderState(12, (void*)1);
+            HitNumber((int)seenKmh, seenX, seenY, seenR, t);
+            RenderState(1, tex);
+            RenderState(12, alpha);
+        }
+        seenTime = 0.0;
+        return;
+    }
 
     float w = (float)RsGlobal[1], h = (float)RsGlobal[2];
     float* v = (float*)((uintptr_t)veh + V_SPEED);
@@ -656,11 +807,11 @@ static void HudDraw_hook()
     Arc(cx, cy, R*0.78f, R, 120, 120 + fmaxf(1.8f, 300*shown), WHITE);
 
     // значки под кругом: сначала чёрная обводка, потом сами значки
-    // замок открывается и закрывается плавно, за 0.4 секунды
+    // замок открывается и закрывается плавно, за 0.3 секунды
     static void* animCar = nullptr;
     static double animTime = 0.0;
     float goal = unlocked ? 1.0f : 0.0f;
-    float step = fminf((float)(now - animTime), 0.05f) * 2.5f;
+    float step = fminf((float)(now - animTime), 0.05f) * 3.3f;
     animTime = now;
     if (veh != animCar) { animCar = veh; lockT = goal; }      // в новой машине без анимации
     else if (lockT < goal) lockT = fminf(goal, lockT + step);
@@ -668,7 +819,7 @@ static void HudDraw_hook()
 
     float iy = cy + R*1.36f;
 
-    // машина и цифра оранжевые; после удара на время краснеют
+    // значок машины и прочность под кругом оранжевые; после удара на время краснеют
     static const CRGBA ORANGE = {255,188,50,255};
     float health = AT(float, V_HEALTH);
     static void* hurtCar = nullptr;
@@ -678,10 +829,11 @@ static void HudDraw_hook()
     else if (health < lastHealth - 5.0f) hurtUntil = now + 1.2;
     lastHealth = health;
     const CRGBA& carColor = now < hurtUntil ? RED : ORANGE;
+    Animate(lights, engine);
     float o = fmaxf(1.0f, R * 0.015f);
     for (int i = 0; i < 8; ++i)
-        Icons(cx + OX[i]*o, iy + OY[i]*o, R, lights, engine, carColor, &BLACK);
-    Icons(cx, iy, R, lights, engine, carColor, nullptr);
+        Icons(cx + OX[i]*o, iy + OY[i]*o, R, lights, carColor, &BLACK);
+    Icons(cx, iy, R, lights, carColor, nullptr);
     // кнопки
     btnR = h * 0.050f;
     btnY = h * 0.91f;
@@ -692,12 +844,27 @@ static void HudDraw_hook()
         Arc(btnX[i], btnY, btnR*0.925f, btnR,       0, 360, RIM);     // тонкая белая обводка
     }
 
-    ButtonIcons(lights, engine);
+    ButtonIcons();
+    SignalButtons(w, h, cx);
 
     // текст
     char buf[16];
-    snprintf(buf, sizeof(buf), "%d", (int)kmh);
-    Label(buf, cx, cy - R*0.085f, R*0.378f, R*0.085f, R*0.045f, WHITE);
+    snprintf(buf, sizeof(buf), "%d", (int)(kmh / 3.6f));     // метры в секунду
+    // удар: машину резко толкнуло или у неё убыла прочность, число скорости оранжевое и трескается
+    static void* hitCar = nullptr;
+    static float lastV[3], lastHp = 0.0f;
+    static double hitTime = 0.0;
+    float hdt = fminf((float)(now - hitTime), 0.05f);
+    float dx = v[0]-lastV[0], dy = v[1]-lastV[1], dz = v[2]-lastV[2];
+    float jerk = sqrtf(dx*dx + dy*dy + dz*dz) * 180.0f;     // км/ч за один кадр
+    if (veh != hitCar || now - hitTime > 0.3) { hitCar = veh; hitUntil = 0.0; }
+    else if (health < lastHp - 0.5f || jerk > fmaxf(2.5f, 90.0f * hdt)) hitUntil = now + 0.8;
+    lastV[0] = v[0]; lastV[1] = v[1]; lastV[2] = v[2];
+    lastHp = health;
+    hitTime = now;
+    seenKmh = kmh; seenTime = now; seenX = cx; seenY = cy; seenR = R;
+    if (now < hitUntil) HitNumber((int)kmh, cx, cy, R, now);
+    else Label(buf, cx, cy - R*0.085f, R*0.378f, R*0.085f, R*0.045f, WHITE);
     if (kmh < 1.0f)     snprintf(buf, sizeof(buf), "N");
     else if (gear == 0) snprintf(buf, sizeof(buf), "R");
     else                snprintf(buf, sizeof(buf), "%d", gear);
@@ -712,22 +879,9 @@ static void HudDraw_hook()
     float fade = (float)((redUntil - now) / 0.15);       // последние 0.15 с красный уходит
     fade = fade < 0.0f ? 0.0f : (fade > 1.0f ? 1.0f : fade);
     CRGBA gearColor = {255, (uint8_t)(255 - 225*fade), (uint8_t)(255 - 225*fade), 255};
-    // удар: машину резко толкнуло или у неё убыла прочность, передача светится оранжевым
-    static void* hitCar = nullptr;
-    static float lastV[3], lastHp = 0.0f;
-    static double hitTime = 0.0, hitUntil = 0.0;
-    float hdt = fminf((float)(now - hitTime), 0.05f);
-    float dx = v[0]-lastV[0], dy = v[1]-lastV[1], dz = v[2]-lastV[2];
-    float jerk = sqrtf(dx*dx + dy*dy + dz*dz) * 180.0f;     // км/ч за один кадр
-    if (veh != hitCar || now - hitTime > 0.3) { hitCar = veh; hitUntil = 0.0; }
-    else if (health < lastHp - 0.5f || jerk > fmaxf(5.0f, 150.0f * hdt)) hitUntil = now + 0.8;
-    lastV[0] = v[0]; lastV[1] = v[1]; lastV[2] = v[2];
-    lastHp = health;
-    hitTime = now;
-    if (now < hitUntil) gearColor = {255, 150, 30, 255};
 
     Label(buf, cx, cy + R*0.60f, R*0.18f, R*0.042f, R*0.032f, gearColor);
-    Label("KM/H", cx, cy + R*0.995f, R*0.15f, R*0.038f, R*0.028f, WHITE);
+    Label("M/S", cx, cy + R*0.32f, R*0.15f, R*0.038f, R*0.028f, WHITE);
     int hp = (int)(health / 10.0f);
     if (hp < 0) hp = 0;
     if (hp > 100) hp = 100;
@@ -771,6 +925,7 @@ static void Touch_hook(int type, int finger, int x, int y)
 
     void* veh = MyVehicle();
     if (!veh) return;
+    if (SignalTouch((float)x, (float)y)) return;
 
     // ближайшая кнопка; зона нажатия заметно больше самого круга
     int i = -1;
@@ -790,7 +945,6 @@ static void Touch_hook(int type, int finger, int x, int y)
         }
         else if (i == 1)
         {
-            pressAt[1] = Now();
             if (engineOff == veh) { engineOff = nullptr; AT(uint8_t, V_FLAGS) |= 0x10; }
             else
             {
@@ -803,7 +957,6 @@ static void Touch_hook(int type, int finger, int x, int y)
         }
         else
         {
-            pressAt[2] = Now();
             int now = (AT(uint8_t, V_LIGHTS) >> 3) & 3;
             int next = now == 2 ? 1 : 2;
             AT(uint8_t, V_LIGHTS) = (AT(uint8_t, V_LIGHTS) & ~0x18) | (next << 3);
@@ -831,7 +984,7 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v44", "w");
+    Log("load: старт v57", "w");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
@@ -869,5 +1022,13 @@ ON_MOD_LOAD()
         !HookSlot(base + SLOT_PLAYER_ENGINE, (void*)PlayerEngine_hook, (void**)&PlayerEngine_orig) ||
         !HookSlot(base + SLOT_DUMMY_ENGINE, (void*)DummyEngine_hook, (void**)&DummyEngine_orig))
         Log("load: звук не подключен");
+    Corona = (decltype(Corona))aml->GetSym(game, "_ZN8CCoronas14RegisterCoronaEjP7CEntityhhhhRK7CVectorffP9RwTexturehhhhfbfbfbb");
+    CoronaTex = (void**)aml->GetSym(game, "gpCoronaTexture");
+    GetColModel = (decltype(GetColModel))aml->GetSym(game, "_ZN7CEntity11GetColModelEv");
+    if (!Corona || !CoronaTex) Log("load: огни поворотников не подключены");
+    if (!GetColModel) Log("load: размеры техники не читаются, огни по запасным");
+    FrontSound = (decltype(FrontSound))aml->GetSym(game, "_ZN12CAudioEngine24ReportFrontendAudioEventEiff");
+    Audio = (void*)aml->GetSym(game, "AudioEngine");
+    if (!FrontSound || !Audio) { FrontSound = nullptr; Log("load: щелчки поворотников не подключены"); }
     Log("load: готово");
 }
