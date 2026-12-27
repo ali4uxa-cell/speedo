@@ -40,7 +40,7 @@ static int*  RsGlobal;
 static const CRGBA BLACK = {0,0,0,255};
 static const CRGBA WHITE = {255,255,255,255}, GREY = {230,232,238,235},
                    DARK = {20,20,30,170}, RED = {220,30,30,255},
-                   BLUE = {40,174,228,255}, YELLOW = {255,210,60,255};
+                   TRACK = {128,130,130,235}, YELLOW = {255,210,60,255};
 
 // журнал шагов для поиска вылета
 #define LOG_PATH "/storage/emulated/0/Android/data/com.rockstargames.gtasa/files/speedo_log.txt"
@@ -93,6 +93,31 @@ static void* MyVehicle()
 
 static void* engineOff = nullptr;   // машина с заглушенным двигателем
 
+// скорость (км/ч), на которой кончается передача. Сначала примерная,
+// после первого переключения мод запоминает настоящую для этой машины
+static float ShiftSpeed(void* veh, int gear, float kmh)
+{
+    static const float DEF[6] = {30, 35, 65, 100, 140, 200};   // [0] = задняя
+    static float shift[6];
+    static void* car = nullptr;
+    static int lastGear = 0;
+    static float lastKmh = 0;
+
+    if (veh != car)
+    {
+        car = veh;
+        for (int i = 0; i < 6; ++i) shift[i] = DEF[i];
+        lastGear = gear;
+        lastKmh = kmh;
+    }
+    if (lastGear >= 1 && lastGear < 5 && gear == lastGear + 1 && lastKmh > 15.0f)
+        shift[lastGear] = lastKmh;
+    lastGear = gear;
+    lastKmh = kmh;
+
+    return shift[gear < 0 || gear > 5 ? 5 : gear];
+}
+
 static void HudDraw_hook()
 {
     static bool entered = false;
@@ -130,10 +155,12 @@ static void HudDraw_hook()
     // круг: чёрная обводка, серое кольцо, красная зона
     float cx = w * 0.69f, cy = h * 0.78f, R = h * 0.072f;
     Arc(cx, cy, R*0.72f, R*1.06f, 119, 421, BLACK);
-    Arc(cx, cy, R*0.77f, R,       121, 388, GREY);
+    Arc(cx, cy, R*0.77f, R,       121, 388, TRACK);
     Arc(cx, cy, R*0.77f, R,       388, 419, RED);
-    float part = fminf(kmh / 240.0f, 1.0f);
-    if (part > 0.0f) Arc(cx, cy, R*0.77f, R, 121, 121 + 298*part, BLUE);
+    // полоска как тахометр: на каждой передаче доходит до красного поля
+    float part = fminf(kmh / ShiftSpeed(veh, gear, kmh) * 0.95f, 1.0f);
+    // на нуле видна белая риска в начале
+    Arc(cx, cy, R*0.77f, R, 121, 121 + fmaxf(6.0f, 298*part), WHITE);
 
     // значки под кругом: машина, фары, замок, двигатель
     float iy = cy + R*1.22f, q = R*0.11f;
@@ -262,7 +289,7 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v11", "w");
+    Log("load: старт v14", "w");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
