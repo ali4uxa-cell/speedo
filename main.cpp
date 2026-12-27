@@ -38,7 +38,7 @@ static void  (*RenderFontBuffer)();
 static int*  RsGlobal;
 
 static const CRGBA BLACK = {0,0,0,255};
-static const CRGBA WHITE = {255,255,255,255}, GREY = {150,155,170,230},
+static const CRGBA WHITE = {255,255,255,255}, GREY = {230,232,238,235},
                    DARK = {20,20,30,170}, RED = {220,30,30,255},
                    BLUE = {40,174,228,255}, YELLOW = {255,210,60,255};
 
@@ -128,7 +128,7 @@ static void HudDraw_hook()
 
     STEP("3 настройки рисования");
     // круг: чёрная обводка, серое кольцо, красная зона
-    float cx = w * 0.76f, cy = h * 0.80f, R = h * 0.13f;
+    float cx = w * 0.69f, cy = h * 0.78f, R = h * 0.072f;
     Arc(cx, cy, R*0.72f, R*1.06f, 119, 421, BLACK);
     Arc(cx, cy, R*0.77f, R,       121, 388, GREY);
     Arc(cx, cy, R*0.77f, R,       388, 419, RED);
@@ -156,13 +156,12 @@ static void HudDraw_hook()
     Rect(ix - q*0.14f, iy - q*1.2f, ix + q*0.14f, iy - q*0.1f, ei);
     STEP("4 круг нарисован");
     // кнопки
-    btnR = h * 0.046f;
-    btnY = h * 0.93f;
+    btnR = h * 0.040f;
+    btnY = h * 0.91f;
     for (int i = 0; i < 3; ++i)
     {
-        btnX[i] = w * 0.25f + i * btnR * 2.5f;
+        btnX[i] = w * 0.295f + i * btnR * 2.75f;
         Arc(btnX[i], btnY, 0, btnR, 0, 360, DARK);
-        Arc(btnX[i], btnY, btnR*0.92f, btnR, 0, 360, WHITE);
     }
 
     float s = btnR * 0.5f;
@@ -197,17 +196,17 @@ static void HudDraw_hook()
     SetColor(&textColor);
     STEP("6 шрифт настроен");
     snprintf(buf, sizeof(buf), "%d", (int)kmh);
-    Text(buf, cx, cy - R*0.3f, h / 275.0f);
+    Text(buf, cx, cy - R*0.3f, h / 500.0f);
     if (kmh < 1.0f)     snprintf(buf, sizeof(buf), "N");
     else if (gear == 0) snprintf(buf, sizeof(buf), "R");
     else                snprintf(buf, sizeof(buf), "%d", gear);
-    Text(buf, cx, cy + R*0.42f, h / 515.0f);
-    Text("KM/H", cx, cy + R*0.82f, h / 645.0f);
+    Text(buf, cx, cy + R*0.42f, h / 930.0f);
+    Text("KM/H", cx, cy + R*0.82f, h / 1160.0f);
     int hp = (int)(AT(float, V_HEALTH) / 10.0f);
     if (hp < 0) hp = 0;
     if (hp > 100) hp = 100;
     snprintf(buf, sizeof(buf), "%d", hp);
-    Text(buf, cx - R*0.62f, cy + R*1.22f + R*0.02f, h / 830.0f);
+    Text(buf, cx - R*0.62f, cy + R*1.22f + R*0.02f, h / 1500.0f);
     STEP("7 текст добавлен");
     RenderFontBuffer();
     STEP("8 кадр готов");
@@ -227,7 +226,7 @@ static void Touch_hook(int type, int finger, int x, int y)
     for (int i = 0; i < 3; ++i)
     {
         float dx = x - btnX[i], dy = y - btnY;
-        if (dx*dx + dy*dy > btnR*btnR) continue;
+        if (dx*dx + dy*dy > btnR*btnR*1.7f) continue;   // зона нажатия чуть больше кнопки
 
         if (i == 0)
             AT(int, V_DOORLOCK) = AT(int, V_DOORLOCK) == 2 ? 1 : 2;
@@ -263,7 +262,7 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v10", "w");
+    Log("load: старт v11", "w");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
