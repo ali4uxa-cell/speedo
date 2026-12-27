@@ -383,6 +383,7 @@ static float ShiftSpeed(void* veh, int gear, float kmh)
 
 // двигатель заглушен: техника плавно катится и не может разогнаться
 static void* engineOff = nullptr;   // машина с заглушенным двигателем
+static int16_t engineModel = 0;     // её модель
 static float coast = 0.0f;          // наибольшая разрешённая скорость
 static double coastTime = 0.0;
 
@@ -616,7 +617,8 @@ static void ClickSound()
 
 static void Lamps(void* mine)
 {
-    if (mine && mine != sigCar)          // пересел в другую технику: всё выключено
+    // другая техника, в том числе новая на месте удалённой старой: всё выключено
+    if (mine && (mine != sigCar || *(int16_t*)((uintptr_t)mine + 0x26) != sigModel))
     {
         sigCar = mine;
         sigModel = *(int16_t*)((uintptr_t)mine + 0x26);
@@ -625,8 +627,8 @@ static void Lamps(void* mine)
     if (!sigMode || !sigCar) return;
     // после выхода остаётся мигать только аварийка
     if (!mine && sigMode != 3) { sigMode = 0; return; }
-    int16_t model = 0;
-    if (!SafeRead((uintptr_t)sigCar + 0x26, &model, 2) || model != sigModel) { sigMode = 0; return; }
+    // читаем напрямую: если /proc/self/mem недоступен, SafeRead выключал сигнал в каждом кадре
+    if (*(int16_t*)((uintptr_t)sigCar + 0x26) != sigModel) { sigMode = 0; return; }
     if (mine) ClickSound();                 // щёлкает, пока сидишь внутри
     if (!Corona || !CoronaTex || !CoronaTex[0]) return;
 
@@ -663,12 +665,9 @@ static void SignalButtons(float w, float h, float cx)
     for (int i = 0; i < 3; ++i)
     {
         float x = sigX[i], y = sigY[i], r = sigR[i];
-        if (i < 2) Arc(x, y, r*0.90f, r, 0, 360, BLACK);      // как у кнопок руля: тонкое чёрное кольцо
-        else
-        {
-            Arc(x, y, 0,        r*0.925f, 0, 360, GLASS);
-            Arc(x, y, r*0.925f, r,        0, 360, RIM);
-        }
+        // тот же фон, что у нижних кнопок: тёмный прозрачный круг и тонкая светлая обводка
+        Arc(x, y, 0,        r*0.925f, 0, 360, GLASS);
+        Arc(x, y, r*0.925f, r,        0, 360, RIM);
         bool on = i == 2 ? sigMode == 3 : (sigMode == i + 1 || sigMode == 3);
         if (i < 2)
         {
@@ -711,15 +710,25 @@ static void SignalButtons(float w, float h, float cx)
 // true, если нажатие пришлось на поворотник или аварийку
 static bool SignalTouch(float x, float y)
 {
+    // расстояние до ближайшей нижней кнопки: в общем месте выигрывает та, что ближе
+    float best = 1e18f;
+    for (int k = 0; k < 3; ++k)
+    {
+        float dx = x - btnX[k], dy = y - btnY;
+        best = fminf(best, dx*dx + dy*dy);
+    }
+    int hit = -1;
     for (int i = 0; i < 3; ++i)
     {
         float dx = x - sigX[i], dy = y - sigY[i];
-        if (dx*dx + dy*dy > sigR[i]*sigR[i]*(i == 2 ? 4.0f : 1.8f)) continue;   // маленькой кнопке зона побольше
-        sigMode = sigMode == i + 1 ? 0 : i + 1;     // повторное нажатие выключает
-        sigStart = Now();
-        return true;
+        float d = dx*dx + dy*dy;
+        float zone = sigR[i] * (i == 2 ? 3.6f : 2.4f);   // зона намного больше самой кнопки
+        if (d <= zone*zone && d < best) { best = d; hit = i; }
     }
-    return false;
+    if (hit < 0) return false;
+    sigMode = sigMode == hit + 1 ? 0 : hit + 1;     // повторное нажатие выключает
+    sigStart = Now();
+    return true;
 }
 
 static void HudDraw_hook()
@@ -756,6 +765,7 @@ static void HudDraw_hook()
     float kmh = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]) * 180.0f;
     int gear = AT(uint8_t, V_GEAR);
 
+    if (engineOff == veh && *(int16_t*)((uintptr_t)veh + 0x26) != engineModel) engineOff = nullptr;
     bool engine = engineOff != veh;
     if (!engine)
     {
@@ -921,7 +931,7 @@ static void Touch_hook(int type, int finger, int x, int y)
     Touch_orig(type, finger, x, y);
     // 2 = нажатие; в паузе и меню спидометр не рисуется, и кнопки молчат
     if (type != 2 || Now() - drawnAt > 0.5) return;
-    if (x < btnX[0] - btnR * 1.15f) return;   // левее уже стрелки управления
+    if (x < btnX[0] - btnR * (y > btnY - btnR*1.5f ? 1.15f : 1.7f)) return;   // левее уже стрелки управления
 
     void* veh = MyVehicle();
     if (!veh) return;
@@ -950,6 +960,7 @@ static void Touch_hook(int type, int finger, int x, int y)
             {
                 float* v = (float*)((uintptr_t)veh + V_SPEED);
                 engineOff = veh;
+                engineModel = *(int16_t*)((uintptr_t)veh + 0x26);
                 coast = sqrtf(v[0]*v[0] + v[1]*v[1]);
                 coastTime = Now();
                 AT(uint8_t, V_FLAGS) &= ~0x10;
@@ -984,7 +995,7 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v57", "w");
+    Log("load: старт v61", "w");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
