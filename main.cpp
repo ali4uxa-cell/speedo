@@ -233,15 +233,26 @@ static void HudDraw_hook()
     Arc(cx, cy, R*0.77f, R,       121, 388, TRACK);
     Arc(cx, cy, R*0.77f, R,       388, 419, RED);
     // полоска как тахометр: на каждой передаче доходит до красного поля
-    float part = fminf(kmh / ShiftSpeed(veh, gear, kmh) * 0.95f, 1.0f);
+    float part = kmh / ShiftSpeed(veh, gear, kmh) * 0.93f;
+    // до переключения полоска не касается красной: у края она только подползает
+    if (part > 0.78f) part = 0.78f + 0.09f * (1.0f - expf(-(part - 0.78f) / 0.09f));
     // стрелка тахометра не прыгает: при переключении плавно откатывается
     static float shown = 0.0f;
     static double shownTime = 0.0;
     double now = Now();
+    // в красную зону полоска заходит ровно тогда, когда игра переключает передачу вверх
+    static void* shiftCar = nullptr;
+    static int prevGear = 0;
+    static double flashUntil = 0.0;
+    if (veh != shiftCar) { shiftCar = veh; flashUntil = 0.0; }
+    else if (prevGear >= 1 && gear == prevGear + 1 && kmh > 15.0f) flashUntil = now + 0.11;
+    prevGear = gear;
+    bool flash = now < flashUntil;
+    if (flash) part = 0.98f;
     float dt = (float)(now - shownTime);
     shownTime = now;
     if (dt > 0.05f) dt = 0.05f;
-    float rate = part < shown ? 6.0f : 18.0f;   // вниз медленнее, чем вверх
+    float rate = flash ? 40.0f : (part < shown ? 13.0f : 18.0f);   // откат от красной быстрый
     shown += (part - shown) * (1.0f - expf(-dt * rate));
     // на нуле видна белая риска в начале
     Arc(cx, cy, R*0.77f, R, 121, 121 + fmaxf(2.5f, 298*shown), WHITE);
@@ -318,7 +329,7 @@ static void HudDraw_hook()
     if (hp > 100) hp = 100;
     snprintf(buf, sizeof(buf), "%d", hp);
     Text(buf, cx - R*0.62f, cy + R*1.22f + R*0.02f, h / 1500.0f);
-    Text("v20", cx, cy - R*1.45f, h / 1500.0f);   // метка версии
+    Text("v22", cx, cy - R*1.45f, h / 1500.0f);   // метка версии
     STEP("7 текст добавлен");
     RenderFontBuffer();
     STEP("8 кадр готов");
@@ -417,7 +428,7 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v20", "w");
+    Log("load: старт v22", "w");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
