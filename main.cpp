@@ -43,8 +43,8 @@ static int*  RsGlobal;
 
 static const CRGBA BLACK = {0,0,0,255};
 static const CRGBA WHITE = {255,255,255,255}, GREY = {230,232,238,235},
-                   GLASS = {125,128,135,105}, RIM = {215,218,225,215}, RED = {220,30,30,255},
-                   TRACK = {128,130,130,235}, YELLOW = {255,210,60,255};
+                   GLASS = {28,28,32,150}, RIM = {222,222,224,240}, RED = {220,30,30,255},
+                   TRACK = {130,130,129,255}, YELLOW = {255,210,60,255};
 
 // журнал шагов для поиска вылета
 #define LOG_PATH "/storage/emulated/0/Android/data/com.rockstargames.gtasa/files/speedo_log.txt"
@@ -91,23 +91,122 @@ static void Rect(float x1, float y1, float x2, float y2, const CRGBA& c)
     Poly(x1, y2, x2, y2, x1, y1, x2, y1, c);
 }
 
-static float outline = 2.0f;   // толщина обводки в пикселях
+static const CRGBA ZONE = {187,50,44,255};   // красная зона круга
 static const float OX[8] = {-1, 1, 0, 0, -0.7f, 0.7f, -0.7f, 0.7f};
 static const float OY[8] = { 0, 0,-1, 1, -0.7f,-0.7f,  0.7f, 0.7f};
 
-static void Text(const char* s, float x, float y, float scale)
+// ---------- свои буквы и цифры, как на образце ----------
+struct Pen { float x, y, w, h, t, grow; const CRGBA* c; };   // коробка буквы и толщина штриха
+
+// ломаная в долях коробки: пары x,y от 0 до 1; не больше 20 точек.
+// Углы сводятся «на ус», поэтому нет ни щелей, ни зубцов
+static void Line(const Pen& p, const float* v, int n)
 {
-    uint16_t gxt[32] = {0};
-    AsciiToGxtChar(s, gxt);
-    SetScale(scale);
-    CRGBA black = BLACK;
-    SetColor(&black);
-    for (int i = 0; i < 8; ++i) PrintString(x + OX[i]*outline, y + OY[i]*outline, gxt);
-    RenderFontBuffer();
-    CRGBA white = WHITE;
-    SetColor(&white);
-    PrintString(x, y, gxt);
-    RenderFontBuffer();
+    float half = p.t * 0.5f + p.grow;
+    float x[20], y[20], ox[20], oy[20];
+    if (n > 20) n = 20;
+    for (int i = 0; i < n; ++i)
+    {
+        x[i] = p.x + p.t*0.5f + v[i*2]   * (p.w - p.t);
+        y[i] = p.y + p.t*0.5f + v[i*2+1] * (p.h - p.t);
+    }
+    bool closed = n > 2 && fabsf(x[0]-x[n-1]) < 0.5f && fabsf(y[0]-y[n-1]) < 0.5f;
+
+    // направление отрезка от точки i к следующей
+    auto dir = [&](int i, float& dx, float& dy)
+    {
+        dx = x[i+1] - x[i];  dy = y[i+1] - y[i];
+        float len = sqrtf(dx*dx + dy*dy);
+        if (len < 0.001f) { dx = 1; dy = 0; return; }
+        dx /= len;  dy /= len;
+    };
+    for (int i = 0; i < n; ++i)
+    {
+        float ax, ay, bx, by;                       // входящий и выходящий отрезки
+        dir(i > 0 ? i-1 : (closed ? n-2 : 0), ax, ay);
+        dir(i < n-1 ? i : (closed ? 0 : n-2), bx, by);
+        float nx = -ay - by, ny = ax + bx;          // сумма нормалей
+        float len = sqrtf(nx*nx + ny*ny);
+        if (len < 0.001f) { nx = -ay; ny = ax; len = 1; }
+        nx /= len;  ny /= len;
+        float k = nx * -ay + ny * ax;               // косинус половины поворота
+        float m = half / fmaxf(k, 0.72f);
+        ox[i] = nx * m;  oy[i] = ny * m;
+        if (!closed && (i == 0 || i == n-1))        // ровные концы
+        {
+            float e = i == 0 ? -half : half;
+            x[i] += (i == 0 ? bx : ax) * e;
+            y[i] += (i == 0 ? by : ay) * e;
+        }
+    }
+    for (int i = 0; i + 1 < n; ++i)
+        Poly(x[i]+ox[i], y[i]+oy[i], x[i+1]+ox[i+1], y[i+1]+oy[i+1],
+             x[i]-ox[i], y[i]-oy[i], x[i+1]-ox[i+1], y[i+1]-oy[i+1], *p.c);
+}
+
+// дуга овала с центром (cx,cy) и радиусами (rx,ry) в долях коробки
+static void Oval(const Pen& p, float cx, float cy, float rx, float ry, float a0, float a1)
+{
+    float v[38];
+    for (int i = 0; i <= 18; ++i)
+    {
+        float a = (a0 + (a1 - a0) * i / 18.0f) * 0.0174533f;
+        v[i*2] = cx + cosf(a)*rx;  v[i*2+1] = cy + sinf(a)*ry;
+    }
+    Line(p, v, 19);
+}
+
+#define L(...) do { static const float v[] = {__VA_ARGS__}; Line(p, v, sizeof(v)/sizeof(float)/2); } while (0)
+static void Glyph(const Pen& p, char ch)
+{
+    switch (ch)
+    {
+    case '0': Oval(p, .5f,.5f,.5f,.5f, 0,360); break;
+    case '1': L(0,.2f, .75f,0, .75f,1); break;
+    case '2': Oval(p, .5f,.28f,.48f,.28f, 180,390); L(.916f,.42f, .02f,1, 1,1); break;
+    case '3': Oval(p, .48f,.25f,.44f,.25f, 200,450); Oval(p, .5f,.73f,.5f,.27f, 270,520); break;
+    case '4': L(.72f,1, .72f,0, 0,.7f, 1,.7f); break;
+    case '5': L(.9f,0, .14f,0, .08f,.46f); Oval(p, .48f,.69f,.52f,.31f, 228,500); break;
+    case '6': L(.78f,0, .1f,.55f); Oval(p, .5f,.69f,.5f,.31f, 0,360); break;
+    case '7': L(0,0, 1,0, .3f,1); break;
+    case '8': Oval(p, .5f,.25f,.42f,.25f, 0,360); Oval(p, .5f,.73f,.5f,.27f, 0,360); break;
+    case '9': Oval(p, .5f,.31f,.5f,.31f, 0,360); L(.9f,.45f, .22f,1); break;
+    case 'N': L(0,1, 0,0, 1,1, 1,0); break;
+    case 'R': L(0,1, 0,0, .55f,0); Oval(p, .55f,.27f,.45f,.27f, 270,450); L(.55f,.54f, 0,.54f); L(.5f,.54f, 1,1); break;
+    case 'K': L(0,0, 0,1); L(.95f,0, 0,.6f); L(.32f,.4f, 1,1); break;
+    case 'M': L(0,1, .08f,0, .5f,.72f, .92f,0, 1,1); break;
+    case '/': L(0,1, 1,0); break;
+    case 'H': L(0,0, 0,1); L(1,0, 1,1); L(0,.5f, 1,.5f); break;
+    }
+}
+#undef L
+
+// ширина буквы относительно высоты
+static float Wide(char ch)
+{
+    switch (ch)
+    {
+    case '0': return 0.84f;  case '1': return 0.42f;  case '/': return 0.55f;
+    case 'N': return 0.95f;  case 'M': return 1.10f;  case 'K': case 'H': return 0.80f;
+    default:  return 0.68f;
+    }
+}
+
+// надпись по центру (cx,cy): h - высота букв, t - штрих, o - чёрная обводка
+static void Label(const char* s, float cx, float cy, float h, float t, float o, const CRGBA& color)
+{
+    float gap = t*0.55f + o*0.6f, total = -gap;
+    for (const char* c = s; *c; ++c) total += Wide(*c)*h + gap;
+    for (int pass = 0; pass < 2; ++pass)          // сначала вся обводка, потом буквы
+    {
+        float x = cx - total*0.5f;
+        for (const char* c = s; *c; ++c)
+        {
+            Pen p = {x, cy - h*0.5f, Wide(*c)*h, h, t, pass ? 0.0f : o, pass ? &color : &BLACK};
+            Glyph(p, *c);
+            x += p.w + gap;
+        }
+    }
 }
 
 // машина, за рулём которой сидит игрок; иначе nullptr
@@ -215,50 +314,51 @@ static void Coast(float* v)
 static void Icons(float cx, float iy, float q, float R, bool lights, bool locked, bool engine, const CRGBA* shade)
 {
     const CRGBA& w  = shade ? *shade : WHITE;
-    const CRGBA& lamp = shade ? *shade : (lights ? YELLOW : GREY);
+    static const CRGBA OFF = {105,106,109,255};   // погашенные фары, как на образце
+    const CRGBA& lamp = shade ? *shade : (lights ? YELLOW : OFF);
     const CRGBA& li = shade ? *shade : (locked ? RED : WHITE);
     const CRGBA& ei = shade ? *shade : (engine ? WHITE : RED);
 
-    float ix = cx - R*0.62f;                       // машина
+    float ix = cx - R*0.643f;                      // машина
     Rect(ix - q*0.6f, iy - q*1.1f, ix + q*0.6f, iy - q*0.55f, w);
     Rect(ix - q*1.1f, iy - q*0.55f, ix + q*1.1f, iy + q*0.1f, w);
-    ix = cx - R*0.21f;                             // фары
+    ix = cx - R*0.215f;                            // фары
     Rect(ix - q*1.1f, iy - q*0.8f, ix - q*0.1f, iy + q*0.8f, lamp);
     for (int i = -1; i <= 1; ++i)
-        Rect(ix + q*0.15f, iy + i*q*0.6f - q*0.13f, ix + q*1.1f, iy + i*q*0.6f + q*0.13f, w);
-    ix = cx + R*0.21f;                             // замок
-    Rect(ix - q*0.8f, iy - q*0.1f, ix + q*0.8f, iy + q*0.9f, li);
-    Arc(ix, iy - q*0.35f, q*0.35f, q*0.6f, 180, 360, li);
-    Rect(ix - q*0.6f, iy - q*0.35f, ix - q*0.35f, iy, li);
-    if (locked) Rect(ix + q*0.35f, iy - q*0.35f, ix + q*0.6f, iy, li);
-    ix = cx + R*0.62f;                             // двигатель
-    Arc(ix, iy, q*0.65f, q*0.95f, -55, 235, ei);
-    Rect(ix - q*0.14f, iy - q*1.2f, ix + q*0.14f, iy - q*0.1f, ei);
+        Rect(ix + q*0.15f, iy + i*q*0.68f - q*0.13f, ix + q*1.2f, iy + i*q*0.68f + q*0.13f, lights ? w : lamp);
+    ix = cx + R*0.215f;                            // замок
+    Rect(ix - q*0.65f, iy - q*0.05f, ix + q*0.65f, iy + q*0.72f, li);
+    Arc(ix, iy - q*0.2f, q*0.24f, q*0.45f, 180, 360, li);
+    Rect(ix - q*0.45f, iy - q*0.2f, ix - q*0.24f, iy, li);
+    Rect(ix + q*0.24f, iy - q*0.2f, ix + q*0.45f, iy, li);
+    ix = cx + R*0.643f;                            // двигатель
+    Arc(ix, iy, q*0.62f, q*0.82f, -55, 235, ei);
+    Rect(ix - q*0.10f, iy - q*1.05f, ix + q*0.10f, iy - q*0.1f, ei);
 }
 
-// значки на кнопках; если задан shade, рисуются этим цветом (обводка)
-static void ButtonIcons(float dx, float dy, bool lights, bool locked, bool engine, const CRGBA* shade)
+// значки на кнопках; все размеры в долях радиуса кнопки, сняты с образца
+static void ButtonIcons(bool lights, bool locked, bool engine)
 {
-    float s = btnR * 0.5f, y = btnY + dy;
+    float r = btnR, y = btnY;
     // замок
-    const CRGBA& lc = shade ? *shade : (locked ? RED : WHITE);
-    float x = btnX[0] + dx;
-    Rect(x - s*0.7f, y - s*0.1f, x + s*0.7f, y + s*0.8f, lc);
-    Arc(x, y - s*0.25f, s*0.3f, s*0.5f, 180, 360, lc);
-    Rect(x - s*0.5f, y - s*0.25f, x - s*0.3f, y, lc);
-    if (locked) Rect(x + s*0.3f, y - s*0.25f, x + s*0.5f, y, lc);
+    const CRGBA& lc = locked ? RED : WHITE;
+    float x = btnX[0];
+    Rect(x - r*0.29f, y - r*0.07f, x + r*0.29f, y + r*0.31f, lc);
+    Arc(x, y - r*0.13f, r*0.115f, r*0.195f, 180, 360, lc);
+    Rect(x - r*0.195f, y - r*0.13f, x - r*0.115f, y - r*0.06f, lc);
+    Rect(x + r*0.115f, y - r*0.13f, x + r*0.195f, y - r*0.06f, lc);
     // двигатель
-    const CRGBA& ec = shade ? *shade : (engine ? WHITE : RED);
-    x = btnX[1] + dx;
-    Arc(x, y, s*0.55f, s*0.78f, -55, 235, ec);
-    Rect(x - s*0.11f, y - s, x + s*0.11f, y - s*0.1f, ec);
+    const CRGBA& ec = engine ? WHITE : RED;
+    x = btnX[1];
+    Arc(x, y, r*0.27f, r*0.38f, -55, 235, ec);
+    Rect(x - r*0.055f, y - r*0.38f, x + r*0.055f, y + r*0.01f, ec);
     // фары
-    const CRGBA& fc = shade ? *shade : (lights ? YELLOW : WHITE);
-    x = btnX[2] + dx;
+    const CRGBA& fc = lights ? YELLOW : WHITE;
+    x = btnX[2];
     for (int i = -1; i <= 1; ++i)
-        Rect(x - s*0.9f, y + i*s*0.45f - s*0.09f, x - s*0.1f, y + i*s*0.45f + s*0.09f, fc);
-    Arc(x + s*0.15f, y, s*0.5f, s*0.7f, -90, 90, fc);
-    Rect(x + s*0.05f, y - s*0.7f, x + s*0.22f, y + s*0.7f, fc);
+        Rect(x - r*0.60f, y + i*r*0.24f - r*0.055f, x - r*0.05f, y + i*r*0.24f + r*0.055f, fc);
+    Rect(x + r*0.09f, y - r*0.37f, x + r*0.23f, y + r*0.37f, fc);
+    Arc(x + r*0.22f, y, r*0.23f, r*0.37f, -90, 90, fc);
 }
 
 static void HudDraw_hook()
@@ -301,11 +401,11 @@ static void HudDraw_hook()
 
     STEP("3 настройки рисования");
     // круг: чёрная обводка, серое кольцо, красная зона
-    float cx = w * 0.295f + h * 0.042f * 2.75f;   // над средней кнопкой
-    float cy = h * 0.73f, R = h * 0.0935f;
-    Arc(cx, cy, R*0.72f, R*1.06f, 119, 421, BLACK);
-    Arc(cx, cy, R*0.77f, R,       121, 388, TRACK);
-    Arc(cx, cy, R*0.77f, R,       388, 419, RED);
+    float cx = w * 0.295f + h * 0.050f * 2.5f;   // над средней кнопкой
+    float cy = h * 0.71f, R = h * 0.0935f;
+    Arc(cx, cy, R*0.725f, R*1.065f, 120, 420, BLACK);
+    Arc(cx, cy, R*0.78f,  R,        120, 390, TRACK);
+    Arc(cx, cy, R*0.78f,  R,        390, 420, ZONE);
     // полоска как тахометр: на каждой передаче доходит до красного поля
     float part = kmh / ShiftSpeed(veh, gear, kmh) * 0.93f;
     // до переключения полоска не касается красной: у края она только подползает
@@ -329,51 +429,53 @@ static void HudDraw_hook()
     float rate = flash ? 40.0f : (part < shown ? 13.0f : 18.0f);   // откат от красной быстрый
     shown += (part - shown) * (1.0f - expf(-dt * rate));
     // на нуле видна белая риска в начале
-    Arc(cx, cy, R*0.77f, R, 121, 121 + fmaxf(2.5f, 298*shown), WHITE);
+    Arc(cx, cy, R*0.78f, R, 120, 120 + fmaxf(1.8f, 300*shown), WHITE);
 
     // значки под кругом: сначала чёрная обводка, потом сами значки
-    float iy = cy + R*1.22f, q = R*0.11f;
-    float o = fmaxf(1.5f, h * 0.0022f);
+    float iy = cy + R*1.265f, q = R*0.11f;
+    float o = fmaxf(1.0f, R * 0.016f);
     for (int i = 4; i < 8; ++i)
         Icons(cx + OX[i]*o*1.4f, iy + OY[i]*o*1.4f, q, R, lights, locked, engine, &BLACK);
     Icons(cx, iy, q, R, lights, locked, engine, nullptr);
     STEP("4 круг нарисован");
     // кнопки
-    btnR = h * 0.042f;
+    btnR = h * 0.050f;
     btnY = h * 0.91f;
     for (int i = 0; i < 3; ++i)
     {
-        btnX[i] = w * 0.295f + i * btnR * 2.75f;
-        Arc(btnX[i], btnY, 0,           btnR*0.90f, 0, 360, GLASS);   // прозрачно-серый круг
-        Arc(btnX[i], btnY, btnR*0.90f,  btnR,       0, 360, RIM);     // светлая обводка
-        Arc(btnX[i], btnY, btnR,        btnR*1.09f, 0, 360, BLACK);   // чёрный край
+        btnX[i] = w * 0.295f + i * btnR * 2.5f;
+        Arc(btnX[i], btnY, 0,          btnR*0.925f, 0, 360, GLASS);   // тёмный прозрачный круг
+        Arc(btnX[i], btnY, btnR*0.925f, btnR,       0, 360, RIM);     // тонкая белая обводка
     }
 
-    for (int i = 4; i < 8; ++i)
-        ButtonIcons(OX[i]*o*1.4f, OY[i]*o*1.4f, lights, locked, engine, &BLACK);
-    ButtonIcons(0, 0, lights, locked, engine, nullptr);
+    ButtonIcons(lights, locked, engine);
 
     STEP("5 кнопки нарисованы");
     // текст
     char buf[16];
-    SetProportional(1);
-    SetFontStyle(1);
-    SetOrientation(0);
-    SetEdge(0);
-    outline = fmaxf(1.5f, h * 0.0022f);
-    STEP("6 шрифт настроен");
     snprintf(buf, sizeof(buf), "%d", (int)kmh);
-    Text(buf, cx, cy - R*0.3f, h / 382.0f);
+    Label(buf, cx, cy - R*0.085f, R*0.378f, R*0.085f, R*0.045f, WHITE);
     if (kmh < 1.0f)     snprintf(buf, sizeof(buf), "N");
     else if (gear == 0) snprintf(buf, sizeof(buf), "R");
     else                snprintf(buf, sizeof(buf), "%d", gear);
-    Text(buf, cx, cy + R*0.42f, h / 718.0f);
-    Text("KM/H", cx, cy + R*0.82f, h / 891.0f);
+    // при переключении новая цифра вспыхивает красным и становится белой
+    static void* labelCar = nullptr;
+    static int lastLabel = -1;
+    static double redUntil = 0.0;
+    int label = kmh < 1.0f ? -1 : gear;
+    if (veh != labelCar) { labelCar = veh; redUntil = 0.0; }
+    else if (label != lastLabel) redUntil = now + 0.40;
+    lastLabel = label;
+    float fade = (float)((redUntil - now) / 0.15);       // последние 0.15 с красный уходит
+    fade = fade < 0.0f ? 0.0f : (fade > 1.0f ? 1.0f : fade);
+    CRGBA gearColor = {255, (uint8_t)(255 - 225*fade), (uint8_t)(255 - 225*fade), 255};
+    Label(buf, cx, cy + R*0.60f, R*0.18f, R*0.042f, R*0.032f, gearColor);
+    Label("KM/H", cx, cy + R*0.995f, R*0.15f, R*0.038f, R*0.028f, WHITE);
     int hp = (int)(AT(float, V_HEALTH) / 10.0f);
     if (hp < 0) hp = 0;
     if (hp > 100) hp = 100;
     snprintf(buf, sizeof(buf), "%d", hp);
-    Text(buf, cx - R*0.62f, cy + R*1.22f + R*0.02f, h / 1136.0f);
+    Label(buf, cx - R*0.643f, cy + R*1.33f, R*0.105f, R*0.024f, R*0.024f, WHITE);
     STEP("7 текст добавлен");
     STEP("8 кадр готов");
     traced = true;
@@ -477,7 +579,7 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v26", "w");
+    Log("load: старт v29", "w");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
