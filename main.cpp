@@ -29,6 +29,7 @@ static void* (*FindPlayerVehicle)(int, bool);
 static void* (*FindPlayerPed)(int);
 static void  (*Poly)(float,float,float,float,float,float,float,float,const CRGBA&);
 static void  (*RenderState)(int, void*);
+static void  (*RenderStateGet)(int, void*);
 static void  (*AsciiToGxtChar)(const char*, uint16_t*);
 static void  (*PrintString)(float, float, uint16_t*);
 static void  (*SetScale)(float);
@@ -217,6 +218,11 @@ static void HudDraw_hook()
     bool lights = ((AT(uint8_t, V_LIGHTS) >> 3) & 3) == 2;
 
     STEP("2 данные машины прочитаны");
+    // запоминаем настройки графики, чтобы вернуть их другим модам
+    void* oldTexture = nullptr;
+    void* oldAlpha = nullptr;
+    RenderStateGet(1, &oldTexture);
+    RenderStateGet(12, &oldAlpha);
     RenderState(1, nullptr);      // без текстуры
     RenderState(12, (void*)1);    // прозрачность
 
@@ -312,11 +318,22 @@ static void HudDraw_hook()
     if (hp > 100) hp = 100;
     snprintf(buf, sizeof(buf), "%d", hp);
     Text(buf, cx - R*0.62f, cy + R*1.22f + R*0.02f, h / 1500.0f);
-    Text("v19", cx, cy - R*1.45f, h / 1500.0f);   // метка версии
+    Text("v20", cx, cy - R*1.45f, h / 1500.0f);   // метка версии
     STEP("7 текст добавлен");
     RenderFontBuffer();
     STEP("8 кадр готов");
     traced = true;
+    RenderState(1, oldTexture);
+    RenderState(12, oldAlpha);
+
+    // раз в 300 кадров отмечаем в логе, что спидометр ещё работает
+    static unsigned frames = 0;
+    if (++frames % 300 == 0)
+    {
+        char alive[64];
+        snprintf(alive, sizeof(alive), "жив: кадр %u", frames);
+        Log(alive);
+    }
 
     visible = true;
 }
@@ -400,7 +417,7 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v19", "w");
+    Log("load: старт v20", "w");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
@@ -410,6 +427,7 @@ ON_MOD_LOAD()
     SYM(FindPlayerPed,     "_Z13FindPlayerPedi");
     SYM(Poly,              "_ZN9CSprite2d13Draw2DPolygonEffffffffRK5CRGBA");
     SYM(RenderState,       "_Z16RwRenderStateSet13RwRenderStatePv");
+    SYM(RenderStateGet,    "_Z16RwRenderStateGet13RwRenderStatePv");
     SYM(AsciiToGxtChar,    "_Z14AsciiToGxtCharPKcPt");
     SYM(PrintString,       "_ZN5CFont11PrintStringEffPt");
     SYM(SetScale,          "_ZN5CFont8SetScaleEf");
