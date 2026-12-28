@@ -51,6 +51,55 @@ static void Log(const char* msg, const char* mode = "a")
     fclose(f);
 }
 static float btnX[3], btnY, btnR;
+
+// единицы скорости: 0 = м/с, 1 = км/ч. Выбор хранится в файле
+#define UNIT_PATH "/storage/emulated/0/Android/data/com.rockstargames.gtasa/files/speedo_units.txt"
+static int unitKmh = 0;
+static float UnitDiv() { return unitKmh ? 1.0f : 3.6f; }
+static const char* UnitName() { return unitKmh ? "KM/H" : "M/S"; }
+
+static void LoadUnit()
+{
+    FILE* f = fopen(UNIT_PATH, "r");
+    if (!f) return;
+    unitKmh = fgetc(f) == '1';
+    fclose(f);
+}
+
+static void UnitChanged(int, int value, void*)
+{
+    unitKmh = value != 0;
+    FILE* f = fopen(UNIT_PATH, "w");
+    if (!f) return;
+    fputc(unitKmh ? '1' : '0', f);
+    fclose(f);
+}
+
+// объявление на случай, если amlmod.h его не подключает (сама функция лежит в aml/mod)
+void* GetInterface(const char* szInterfaceName);
+
+// из SAUtils нужна одна функция; первые три объявлены только чтобы она стояла на своём месте
+// (порядок взят из официального isautils.h)
+struct SAUtilsMenu
+{
+    virtual uintptr_t IsFLALoaded() = 0;
+    virtual int AddSettingsItem() = 0;
+    virtual int ValueOfSettingsItem(int) = 0;
+    virtual int AddClickableItem(unsigned char tab, const char* name, int init, int min, int max,
+                                 const char** names, void (*changed)(int, int, void*)) = 0;
+};
+
+static void AddMenuItem()
+{
+    static bool done = false;
+    if (done) return;
+    done = true;
+    SAUtilsMenu* menu = (SAUtilsMenu*)GetInterface("SAUtils");
+    if (!menu) { Log("меню: SAUtils не найден"); return; }
+    static const char* names[2] = { "m/s", "km/h" };
+    menu->AddClickableItem(5, "Speedometer Units", unitKmh, 0, 1, names, UnitChanged);    // 5 = Mods Settings
+    Log("меню: переключатель добавлен");
+}
 static double drawnAt = 0.0;    // когда кнопки рисовались в последний раз
 
 static double Now()
@@ -273,7 +322,7 @@ static void HitNumber(int kmh, float cx, float cy, float R, double now)
 {
     static const CRGBA HIT = {255, 150, 30, 255};
     char buf[16];
-    snprintf(buf, sizeof(buf), "%d", (int)(kmh / 3.6f));     // на экране метры в секунду
+    snprintf(buf, sizeof(buf), "%d", (int)(kmh / UnitDiv()));
     float k = Clamp01((float)((hitUntil - now) / 0.8));
     GlitchLabel(buf, cx, cy - R*0.085f, R*0.378f, R*0.085f, R*0.045f, HIT, k, now);
 }
@@ -615,7 +664,8 @@ static float Fade()     // яркость 0..1
 static bool  Lit()   { return Phase() < 0.35f; }      // для щелчков
 
 // свой проигрыватель на OpenSL ES, библиотека берётся на ходу (без правки сборки)
-static SLAndroidSimpleBufferQueueItf clickQueue;
+// два проигрывателя: щелчки поворотников не обрывают звуки замка и фар
+static SLAndroidSimpleBufferQueueItf clickQueue, lockQueue;
 
 static bool SoundInit()
 {
@@ -629,7 +679,7 @@ static bool SoundInit()
     SLInterfaceID* idQueue  = (SLInterfaceID*)dlsym(lib, "SL_IID_ANDROIDSIMPLEBUFFERQUEUE");
     if (!create || !idEngine || !idPlay || !idQueue) return false;
 
-    SLObjectItf engineObj, mix, player;
+    SLObjectItf engineObj, mix;
     SLEngineItf engine;
     if (create(&engineObj, 0, nullptr, 0, nullptr, nullptr) != SL_RESULT_SUCCESS ||
         (*engineObj)->Realize(engineObj, SL_BOOLEAN_FALSE) != SL_RESULT_SUCCESS ||
@@ -646,35 +696,61 @@ static bool SoundInit()
     SLDataSink sink = { &to, nullptr };
     const SLInterfaceID need[1] = { *idQueue };
     const SLboolean yes[1] = { SL_BOOLEAN_TRUE };
-    SLPlayItf play;
-    if ((*engine)->CreateAudioPlayer(engine, &player, &source, &sink, 1, need, yes) != SL_RESULT_SUCCESS ||
-        (*player)->Realize(player, SL_BOOLEAN_FALSE) != SL_RESULT_SUCCESS ||
-        (*player)->GetInterface(player, *idPlay, &play) != SL_RESULT_SUCCESS ||
-        (*player)->GetInterface(player, *idQueue, &clickQueue) != SL_RESULT_SUCCESS) return false;
-    return (*play)->SetPlayState(play, SL_PLAYSTATE_PLAYING) == SL_RESULT_SUCCESS;
+    SLAndroidSimpleBufferQueueItf* queues[2] = { &clickQueue, &lockQueue };
+    for (int i = 0; i < 2; ++i)
+    {
+        SLObjectItf player;
+        SLPlayItf play;
+        if ((*engine)->CreateAudioPlayer(engine, &player, &source, &sink, 1, need, yes) != SL_RESULT_SUCCESS ||
+            (*player)->Realize(player, SL_BOOLEAN_FALSE) != SL_RESULT_SUCCESS ||
+            (*player)->GetInterface(player, *idPlay, &play) != SL_RESULT_SUCCESS ||
+            (*player)->GetInterface(player, *idQueue, queues[i]) != SL_RESULT_SUCCESS ||
+            (*play)->SetPlayState(play, SL_PLAYSTATE_PLAYING) != SL_RESULT_SUCCESS) return false;
+    }
+    return true;
+}
+
+// свой звук запускается один раз, при первом щелчке
+static bool SoundReady()
+{
+    // static-инициализация выполняется ровно один раз, даже если касание и отрисовка в разных потоках
+    static const bool ready = []
+    {
+        bool ok = SoundInit();
+        Log(ok ? "звук: щелчки из записи" : "звук: игровой");
+        return ok;
+    }();
+    return ready;
+}
+
+static void Play(SLAndroidSimpleBufferQueueItf queue, const int16_t* data, size_t bytes)
+{
+    (*queue)->Clear(queue);
+    (*queue)->Enqueue(queue, data, bytes);
+}
+
+// замок: один из двух звуков наугад
+static void LockSound()
+{
+    if (!SoundReady()) { if (FrontSound) FrontSound(Audio, SND_TICK, 0.0f, 1.0f); return; }
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    unsigned mix = (unsigned)t.tv_nsec * 2654435761u;
+    if (mix >> 31) Play(lockQueue, LOCK_A, sizeof(LOCK_A));
+    else           Play(lockQueue, LOCK_B, sizeof(LOCK_B));
 }
 
 // "тик" при загорании, "так" при гашении; у аварийки свои
 static void ClickSound()
 {
     static bool was = false;
-    static int ready = -1;
     static double start = 0.0;
     if (start != sigStart) { start = sigStart; was = false; }   // новое включение: первый "тик" не теряется
     bool lit = sigMode != 0 && Lit();
     if (sigMode && lit != was)
     {
-        if (ready < 0)
-        {
-            ready = SoundInit();
-            Log(ready ? "звук: щелчки из записи" : "звук: игровой");
-        }
         const int16_t* data = sigMode == 3 ? (lit ? HAZ_TIK : HAZ_TAK) : (lit ? TURN_TIK : TURN_TAK);
-        if (ready)
-        {
-            (*clickQueue)->Clear(clickQueue);
-            (*clickQueue)->Enqueue(clickQueue, data, sizeof(HAZ_TIK));
-        }
+        if (SoundReady()) Play(clickQueue, data, sizeof(HAZ_TIK));
         else if (FrontSound) FrontSound(Audio, SND_TICK, 0.0f, lit ? 1.0f : 0.8f);
     }
     was = lit;
@@ -900,6 +976,7 @@ static void HudDraw_hook()
 
     void* veh = MyVehicle();
     UpdateLock(veh);
+    AddMenuItem();          // к этому моменту все моды уже загружены
     Lamps(veh);
     if (!veh)
     {
@@ -1022,7 +1099,7 @@ static void HudDraw_hook()
 
     // текст
     char buf[16];
-    snprintf(buf, sizeof(buf), "%d", (int)(kmh / 3.6f));     // метры в секунду
+    snprintf(buf, sizeof(buf), "%d", (int)(kmh / UnitDiv()));
     // удар: машину резко толкнуло или у неё убыла прочность, число скорости оранжевое и трескается
     static void* hitCar = nullptr;
     static float lastV[3], lastHp = 0.0f;
@@ -1054,7 +1131,7 @@ static void HudDraw_hook()
     CRGBA gearColor = {255, (uint8_t)(255 - 225*fade), (uint8_t)(255 - 225*fade), 255};
 
     Label(buf, cx, cy + R*0.60f, R*0.18f, R*0.042f, R*0.032f, gearColor);
-    Label("M/S", cx, cy + R*0.32f, R*0.15f, R*0.038f, R*0.028f, WHITE);
+    Label(UnitName(), cx, cy + R*0.32f, R*0.15f, R*0.038f, R*0.028f, WHITE);
     int hp = (int)(health / 10.0f);
     if (hp < 0) hp = 0;
     if (hp > 100) hp = 100;
@@ -1089,6 +1166,14 @@ static void DummyEngine_hook(void* audio, void* params)
     if (!Muted(audio)) DummyEngine_orig(audio, params);
 }
 
+// фары: свой звук на включение и на выключение
+static void LightSound(bool on)
+{
+    if (!SoundReady()) { if (FrontSound) FrontSound(Audio, SND_TICK, 0.0f, on ? 1.0f : 0.8f); return; }
+    if (on) Play(lockQueue, LIGHT_ON, sizeof(LIGHT_ON));
+    else    Play(lockQueue, LIGHT_OFF, sizeof(LIGHT_OFF));
+}
+
 static void Touch_hook(int type, int finger, int x, int y)
 {
     Touch_orig(type, finger, x, y);
@@ -1114,6 +1199,7 @@ static void Touch_hook(int type, int finger, int x, int y)
         if (i == 0)
         {
             unlocked = !unlocked;
+            LockSound();
             UpdateLock(veh);
         }
         else if (i == 1)
@@ -1134,6 +1220,7 @@ static void Touch_hook(int type, int finger, int x, int y)
             int now = (AT(uint8_t, V_LIGHTS) >> 3) & 3;
             int next = now == 2 ? 1 : 2;
             AT(uint8_t, V_LIGHTS) = (AT(uint8_t, V_LIGHTS) & ~0x18) | (next << 3);
+            LightSound(next == 2);
         }
     }
 }
@@ -1165,7 +1252,8 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v70", "w");
+    Log("load: старт v74", "w");
+    LoadUnit();
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
