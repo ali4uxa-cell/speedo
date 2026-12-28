@@ -640,12 +640,24 @@ static bool LampDummies(int16_t model, float out[6])
     return false;
 }
 
-// машины с отдельной секцией поворотника: сдвиг от фары (наружу, вперёд, вверх) в метрах.
-// Новую машину добавлять строкой сюда; номер модели пишется в журнал
-struct SignalSpot { int16_t model; float out, fwd, up; };
-static const SignalSpot SPOTS[] = {
-    { 554, 0.30f, 0.0f, 0.0f },     // пикап Yosemite: оранжевая секция с краю от фар
-};
+static uintptr_t TheCam;            // камера игры
+static bool lampsInLoop = false;    // огни ставит игровой цикл, а не HUD
+
+// видно ли огонь с места камеры: корона рисуется поверх кузова своей машины, поэтому прячем сами
+static bool LampSeen(void* car, const float pos[3], bool front)
+{
+    uintptr_t mc = 0, mv = 0;
+    float c[16], v[16];
+    if (!TheCam || !SafeRead(TheCam + 0x14, &mc, sizeof(mc)) || !SafeRead((uintptr_t)car + 0x14, &mv, sizeof(mv)) ||
+        !SafeRead(mc, c, sizeof(c)) || !SafeRead(mv, v, sizeof(v))) return true;
+    float dx = c[12] - v[12], dy = c[13] - v[13], dz = c[14] - v[14];
+    float lx = dx*v[0] + dy*v[1] + dz*v[2];             // камера: вправо от машины
+    float ly = dx*v[4] + dy*v[5] + dz*v[6];             // и вперёд
+    if (lx * (pos[0] < 0 ? -1.0f : 1.0f) > fabsf(pos[0])) return true;    // смотрим с этого борта
+    return front ? ly > pos[1] : ly < pos[1];
+}
+
+static void DrawLamps();
 
 static void Lamps(void* mine)
 {
@@ -662,6 +674,12 @@ static void Lamps(void* mine)
     // читаем напрямую: если /proc/self/mem недоступен, SafeRead выключал сигнал в каждом кадре
     if (*(int16_t*)((uintptr_t)sigCar + 0x26) != sigModel) { sigMode = 0; return; }
     if (mine) ClickSound();                 // щёлкает, пока сидишь внутри
+    if (!lampsInLoop) DrawLamps();          // запасной путь, если игровой цикл не перехвачен
+}
+
+static void DrawLamps()
+{
+    if (!sigMode || !sigCar || *(int16_t*)((uintptr_t)sigCar + 0x26) != sigModel) return;
     if (!Corona || !CoronaTex || !CoronaTex[0]) return;
 
     float box[6] = {-0.9f, -2.2f, -0.4f, 0.9f, 2.2f, 0.8f};     // запасные размеры
@@ -695,13 +713,7 @@ static void Lamps(void* mine)
         const float* d = lamp + (i < 2 ? 0 : 3);
         float side = fmaxf(d[0], 0.15f);                     // у мотоцикла фара одна, по центру
         float pos[3] = { left ? -side : side, d[1] + (i < 2 ? 0.05f : -0.05f), d[2] };   // чуть перед стеклом
-        for (const SignalSpot& sp : SPOTS)
-            if (i < 2 && sp.model == sigModel)               // передние: на своей секции
-            {
-                pos[0] += left ? -sp.out : sp.out;
-                pos[1] += sp.fwd;
-                pos[2] += sp.up;
-            }
+        if (!LampSeen(sigCar, pos, i < 2)) continue;
         Corona(0x53500000u + i, sigCar, 255, 140, 0, (unsigned char)(255 * k), pos, size, 150.0f,
                CoronaTex[0], 0, 0, 0, 0, 0.0f, false, 1.5f, false, 15.0f, false, false);
     }
@@ -1036,6 +1048,13 @@ static void Touch_hook(int type, int finger, int x, int y)
 #define SLOT_TOUCH      0x675DE4   // ячейка с адресом AND_TouchEvent
 #define SLOT_PLAYER_ENGINE 0x670948   // звук мотора машины игрока
 #define SLOT_DUMMY_ENGINE  0x67179C   // звук мотора без водителя
+static void (*Coronas_orig)();
+static void Coronas_hook()
+{
+    DrawLamps();            // до обновления корон: положение берётся из этого же кадра
+    Coronas_orig();
+}
+
 static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 {
     uintptr_t page = slot & ~(uintptr_t)0xFFF;
@@ -1048,7 +1067,7 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v64", "w");
+    Log("load: старт v66", "w");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
@@ -1091,6 +1110,11 @@ ON_MOD_LOAD()
     GetColModel = (decltype(GetColModel))aml->GetSym(game, "_ZN7CEntity11GetColModelEv");
     if (!Corona || !CoronaTex) Log("load: огни поворотников не подключены");
     ModelInfos = (void**)aml->GetSym(game, "_ZN10CModelInfo16ms_modelInfoPtrsE");
+    TheCam = (uintptr_t)aml->GetSym(game, "TheCamera");
+    void* update = (void*)aml->GetSym(game, "_ZN8CCoronas6UpdateEv");
+    if (update) aml->Hook(update, (void*)Coronas_hook, (void**)&Coronas_orig);
+    lampsInLoop = Coronas_orig != nullptr;
+    Log(lampsInLoop ? "огни: из игрового цикла" : "огни: из HUD");
     if (!GetColModel) Log("load: размеры техники не читаются, огни по запасным");
     FrontSound = (decltype(FrontSound))aml->GetSym(game, "_ZN12CAudioEngine24ReportFrontendAudioEventEiff");
     Audio = (void*)aml->GetSym(game, "AudioEngine");
