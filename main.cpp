@@ -657,6 +657,17 @@ static bool LampSeen(void* car, const float pos[3], bool front)
     return front ? ly > pos[1] : ly < pos[1];
 }
 
+static uintptr_t sigType = 0;       // тип объекта машины с сигналом
+
+// машина ещё та же самая: после загрузки сохранения её память может быть уже освобождена
+static bool SigAlive()
+{
+    uintptr_t type = 0;
+    int16_t model = 0;
+    return SafeRead((uintptr_t)sigCar, &type, sizeof(type)) && type == sigType &&
+           SafeRead((uintptr_t)sigCar + 0x26, &model, sizeof(model)) && model == sigModel;
+}
+
 static void DrawLamps();
 
 static void Lamps(void* mine)
@@ -666,20 +677,20 @@ static void Lamps(void* mine)
     {
         sigCar = mine;
         sigModel = *(int16_t*)((uintptr_t)mine + 0x26);
+        sigType = *(uintptr_t*)mine;
         sigMode = 0;
     }
     if (!sigMode || !sigCar) return;
     // после выхода остаётся мигать только аварийка
     if (!mine && sigMode != 3) { sigMode = 0; return; }
-    // читаем напрямую: если /proc/self/mem недоступен, SafeRead выключал сигнал в каждом кадре
-    if (*(int16_t*)((uintptr_t)sigCar + 0x26) != sigModel) { sigMode = 0; return; }
+    if (!SigAlive()) { sigMode = 0; return; }
     if (mine) ClickSound();                 // щёлкает, пока сидишь внутри
     if (!lampsInLoop) DrawLamps();          // запасной путь, если игровой цикл не перехвачен
 }
 
 static void DrawLamps()
 {
-    if (!sigMode || !sigCar || *(int16_t*)((uintptr_t)sigCar + 0x26) != sigModel) return;
+    if (!sigMode || !sigCar || !SigAlive()) return;
     if (!Corona || !CoronaTex || !CoronaTex[0]) return;
 
     float box[6] = {-0.9f, -2.2f, -0.4f, 0.9f, 2.2f, 0.8f};     // запасные размеры
@@ -1067,7 +1078,7 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v66", "w");
+    Log("load: старт v67", "w");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
