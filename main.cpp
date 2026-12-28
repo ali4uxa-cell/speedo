@@ -323,7 +323,6 @@ static void GlitchLabel(const char* str, float cx, float cy, float h, float t, f
 // последнее, что было на экране: нужно, чтобы показать удар после вылета с мотоцикла
 static double hitUntil = 0.0, seenTime = 0.0;
 static float  seenKmh = 0.0f, seenX = 0.0f, seenY = 0.0f, seenR = 0.0f;
-static bool   seenBike = false;   // только с мотоцикла и велика слетают, из самолёта выпрыгивают
 static int    hitKind = 0;   // 0 стена или машина, 1 пешеход, 2 столб, забор и прочие предметы
 
 static float Clamp01(float);
@@ -746,6 +745,30 @@ static void Play(SLAndroidSimpleBufferQueueItf queue, const int16_t* data, size_
     (*queue)->Enqueue(queue, data, bytes);
 }
 
+// мягкое глушение: мотор за секунду сбавляет обороты и стихает (звук считается в коде)
+#define STOP_LEN 22050              // 1 с при 22050 Гц
+#define STOP_VOL 8000.0f            // громкость; тише или громче менять здесь
+static void EngineStopSound()
+{
+    if (!SoundReady()) return;
+    static int16_t data[STOP_LEN];
+    static bool made = false;
+    if (!made)
+    {
+        made = true;
+        float ph = 0.0f;
+        for (int i = 0; i < STOP_LEN; ++i)
+        {
+            float t = (float)i / STOP_LEN;
+            ph += 6.2831853f * (70.0f - 48.0f * t) / 22050.0f;      // обороты падают
+            float v = 0.6f*sinf(ph) + 0.3f*sinf(2*ph + 0.7f) + 0.15f*sinf(3*ph + 1.9f) + 0.1f*sinf(5*ph);
+            float in = fminf(1.0f, i / 1100.0f);                    // без щелчка в начале
+            data[i] = (int16_t)(STOP_VOL * v * in * (1.0f - t) * (1.0f - t));
+        }
+    }
+    Play(lockQueue, data, sizeof(data));
+}
+
 // замок: один из двух звуков наугад
 static void LockSound()
 {
@@ -1036,7 +1059,10 @@ static void HudDraw_hook()
         bare = Is(IsPlane, model) || Is(IsHeli, model) || Is(IsBoat, model) || Is(IsBmx, model) || model == 432;   // 432 = танк Rhino
         // багги и самоделки: панель как у мотоцикла
         // 424 BF Injection, 568 Bandito, 571 Kart, 539 Vortex
-        if (model == 424 || model == 568 || model == 571 || model == 539) hasLock = hasSignals = false;
+        // открытый и аэропортовый: 457 Caddy, 485 Baggage, 530 Forklift, 531 Tractor,
+        // 532 Combine, 572 Mower, 583 Tug
+        static const int OPEN[] = {424, 568, 571, 539, 457, 485, 530, 531, 532, 572, 583};
+        for (int id : OPEN) if (model == id) hasLock = hasSignals = false;
         if (bare) hasSignals = false;
         if (!hasSignals) sigMode = 0;
     }          // к этому моменту все моды уже загружены
@@ -1044,8 +1070,7 @@ static void HudDraw_hook()
     if (!veh)
     {
         double t = Now();
-        // пропал из транспорта на ходу: слетел с мотоцикла
-        if (seenBike && seenKmh > 25.0f && t - seenTime < 0.3) hitUntil = t + 0.8;
+        // удар прямо перед вылетом: число досвечивается. Просто спрыгнул - ничего
         if (t < hitUntil && seenR > 0.0f)
         {
             // те же настройки графики, что и у спидометра, иначе число рисуется с чужой текстурой
@@ -1179,11 +1204,12 @@ static void HudDraw_hook()
     else
     {
         float less = bike ? 1.05f : 1.0f;    // на мотоцикле чувствительность на 5% ниже
-        // в воздухе скорость резко меняется и без удара: самолёту и вертолёту
-        // для рывка нужно ещё настоящее касание, записанное игрой
+        // рывок без касания (воздух, прыжок, вилли) ударом не считается
+        static double touchTime = 0.0;
+        if (AT(float, 0xDC) > 0.0f && AT(void*, 0xE0)) touchTime = now;
+        bool touch = now - touchTime < 0.15;
         int vm = *(int16_t*)((uintptr_t)veh + 0x26);
-        bool air = Is(IsPlane, vm) || Is(IsHeli, vm) || Is(IsBoat, vm) || vm == 539;   // ещё лодки (волны) и Vortex
-        bool touch = !air || (AT(float, 0xDC) > 0.0f && AT(void*, 0xE0));
+        bool air = Is(IsPlane, vm) || Is(IsHeli, vm);
         if (health < lastHp - 0.5f*less || (touch && jerk > fmaxf(2.5f, 90.0f * hdt) * less))
         {
             hitUntil = now + 0.8;
@@ -1196,7 +1222,7 @@ static void HudDraw_hook()
         uint8_t type = 0;
         if (kmh > 12.0f * less && AT(float, 0xDC) > 0.0f && ent &&
             (ent != lastEnt || now - entTime > 1.0) &&
-            SafeRead((uintptr_t)ent + 0x3A, &type, 1) && ((type & 7) == 3 || (type & 7) == 4))
+            SafeRead((uintptr_t)ent + 0x3A, &type, 1) && ((type & 7) == 3 || (type & 7) == 4 || (type & 7) == 5 || (air && (type & 7) == 2)))   // 5 = ещё не сломанный столб
         {
             lastEnt = ent;
             entTime = now;
@@ -1208,7 +1234,6 @@ static void HudDraw_hook()
     lastV[0] = v[0]; lastV[1] = v[1]; lastV[2] = v[2];
     lastHp = health;
     hitTime = now;
-    seenBike = bike || Is(IsBmx, *(int16_t*)((uintptr_t)veh + 0x26));
     seenKmh = kmh; seenTime = now; seenX = cx; seenY = cy; seenR = R;
     if (now < hitUntil) HitNumber((int)kmh, cx, cy, R, now);
     else Label(buf, cx, cy - R*0.085f, R*0.378f, R*0.085f, R*0.045f, WHITE);
@@ -1310,11 +1335,12 @@ static void Touch_hook(int type, int finger, int x, int y)
         }
         else if (i == 1)
         {
-            if (engineOff == veh) { engineOff = nullptr; AT(uint8_t, V_FLAGS) |= 0x10; }
+            if (engineOff == veh) { engineOff = nullptr; AT(uint8_t, V_FLAGS) |= 0x10; if (SoundReady()) (*lockQueue)->Clear(lockQueue); }
             else
             {
                 float* v = (float*)((uintptr_t)veh + V_SPEED);
                 engineOff = veh;
+                EngineStopSound();
                 engineModel = *(int16_t*)((uintptr_t)veh + 0x26);
                 coast = sqrtf(v[0]*v[0] + v[1]*v[1]);
                 coastTime = Now();
@@ -1358,7 +1384,7 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v85", "w");
+    Log("load: старт v88", "w");
     LoadUnit();
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
