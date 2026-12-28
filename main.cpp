@@ -997,33 +997,16 @@ static bool SignalTouch(float x, float y)
     }
     if (hit < 0) return false;
     sigMode = sigMode == hit + 1 ? 0 : hit + 1;     // повторное нажатие выключает
+    { char line[32]; snprintf(line, sizeof(line), "сигнал: %d", sigMode); Log(line); }
     sigStart = Now();
     return true;
 }
 
-// удар: горизонтальная скорость изменилась больше чем на HIT_KMH за десятую долю секунды.
-// Тормоз и газ так резко не умеют (это было бы больше 2g)
-#define HIT_KMH 7.5f
-static bool Crashed(float vx, float vy, double now, bool reset)
-{
-    static float  x[32], y[32];
-    static double t[32];
-    static int head = 0, count = 0;
-    if (reset) count = 0;
-    bool hit = false;
-    for (int i = 0; i < count; ++i)
-    {
-        int k = (head - 1 - i + 32) % 32;
-        if (i > 0 && now - t[k] > 0.105) break;     // только последняя десятая секунды
-        float dx = vx - x[k], dy = vy - y[k];
-        if (sqrtf(dx*dx + dy*dy) > HIT_KMH) hit = true;
-    }
-    x[head] = vx; y[head] = vy; t[head] = now;
-    head = (head + 1) % 32;
-    if (count < 32) ++count;
-    if (hit) count = 1;                     // один удар не считается дважды
-    return hit;
-}
+// удар берётся у самой игры (смещения проверены по libGTASA.so 2.00, 32 бит):
+// +0xDC сила столкновения за этот кадр, +0x90 масса. Тормоз, газ и занос столкновений не дают
+#define V_MASS    0x90
+#define V_IMPACT  0xDC
+#define HIT_KMH   1.2f     // на сколько км/ч удар изменил бы скорость; меньше = чувствительнее
 
 // 4. здоровье вместе с бронёй водителя: пули часто попадают в него, а не в кузов
 static float DriverHealth()
@@ -1050,12 +1033,16 @@ static void ParkLights(void* mine)
         return;
     }
     if (!inside) return;
+    char line[64];                          // отметки для поиска вылета
+    snprintf(line, sizeof(line), "выход: сигнал %d, свет %d", sigMode, (*(uint8_t*)((uintptr_t)inside + V_LIGHTS) >> 3) & 3);
+    Log(line);
     uintptr_t type = 0;
     if (inside == lockCar && SafeRead((uintptr_t)inside, &type, sizeof(type)) && type == lockType)
     {
         before = *(uint8_t*)((uintptr_t)inside + V_LIGHTS) & 0x18;
         *(uint8_t*)((uintptr_t)inside + V_LIGHTS) = (*(uint8_t*)((uintptr_t)inside + V_LIGHTS) & ~0x18) | (1 << 3);
         parked = inside;
+        Log("выход: фары погашены");
     }
     inside = nullptr;
 }
@@ -1067,6 +1054,7 @@ static void HudDraw_hook()
     void* veh = MyVehicle();
     UpdateLock(veh);
     AddMenuItem();          // к этому моменту все моды уже загружены
+    SoundReady();           // звук запускается заранее, а не в момент первого сигнала
     ParkLights(veh);
     Lamps(veh);
     if (!veh)
@@ -1197,7 +1185,11 @@ static void HudDraw_hook()
     static double hitTime = 0.0;
     bool fresh = veh != hitCar || now - hitTime > 0.3;
     float driver = DriverHealth();
-    bool crash = Crashed(v[0] * 180.0f, v[1] * 180.0f, now, fresh);
+    static float lastImpact = 0.0f;
+    float mass = AT(float, V_MASS), impact = AT(float, V_IMPACT);
+    // у стоящей машины старое значение может не сбрасываться, поэтому нужно именно новое
+    bool crash = impact != lastImpact && mass > 1.0f && impact / mass * 180.0f > HIT_KMH;
+    lastImpact = impact;
     if (fresh) { hitCar = veh; hitUntil = 0.0; }
     else if (crash || health < lastHp - 0.5f || (driver >= 0.0f && driver < lastDriver - 0.5f))
         hitUntil = now + 0.8;
@@ -1304,6 +1296,7 @@ static void Touch_hook(int type, int finger, int x, int y)
         }
         else if (i == 1)
         {
+            Log(engineOff == veh ? "кнопка: завести" : "кнопка: заглушить");
             if (engineOff == veh) { engineOff = nullptr; AT(uint8_t, V_FLAGS) |= 0x10; keyTurned = Now(); EngineSound(true); }
             else
             {
@@ -1353,7 +1346,8 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v79", "w");
+    rename(LOG_PATH, LOG_PATH ".old");      // лог прошлого запуска сохраняется
+    Log("load: старт v82", "w");
     LoadUnit();
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
