@@ -52,6 +52,13 @@ static void Log(const char* msg, const char* mode = "a")
 }
 static float btnX[3], btnY, btnR;
 
+// какой транспорт: спрашиваем у самой игры по номеру модели
+typedef int (*ModelCheck)(int);
+static ModelCheck IsBike, IsBmx, IsQuad, IsBoat, IsCar, IsMonster;
+static bool Is(ModelCheck f, int model) { return f && (f(model) & 0xFF); }
+static bool hasLock = true;      // есть двери: нужна кнопка замка
+static bool hasSignals = true;   // есть поворотники и аварийка
+
 // единицы скорости: 0 = м/с, 1 = км/ч. Выбор хранится в файле
 #define UNIT_PATH "/storage/emulated/0/Android/data/com.rockstargames.gtasa/files/speedo_units.txt"
 static int unitKmh = 0;
@@ -315,12 +322,14 @@ static void GlitchLabel(const char* str, float cx, float cy, float h, float t, f
 // последнее, что было на экране: нужно, чтобы показать удар после вылета с мотоцикла
 static double hitUntil = 0.0, seenTime = 0.0;
 static float  seenKmh = 0.0f, seenX = 0.0f, seenY = 0.0f, seenR = 0.0f;
+static int    hitKind = 0;   // 0 стена или машина, 1 пешеход, 2 столб, забор и прочие предметы
 
 static float Clamp01(float);
 
 static void HitNumber(int kmh, float cx, float cy, float R, double now)
 {
-    static const CRGBA HIT = {255, 150, 30, 255};
+    static const CRGBA HITS[3] = {{255,150,30,255}, {255,60,90,255}, {255,230,60,255}};
+    const CRGBA& HIT = HITS[hitKind];
     char buf[16];
     snprintf(buf, sizeof(buf), "%d", (int)(kmh / UnitDiv()));
     float k = Clamp01((float)((hitUntil - now) / 0.8));
@@ -516,29 +525,32 @@ static void Icons(float cx, float iy, float R, bool lights,
     auto Box = [&](float x, float x1, float y1, float x2, float y2, const CRGBA& c)
     { Rect(x + x1*u, iy + y1*u, x + x2*u, iy + y2*u, c); };
 
-    float x = cx - 51.0f*u;                        // машина: крыша трапецией и корпус
+    float x = cx - (hasLock ? 51.0f : 35.0f)*u;    // машина: крыша трапецией и корпус
     Poly(x - 5.2f*u, iy - 3.1f*u,  x + 5.2f*u, iy - 3.1f*u,
          x - 4.3f*u, iy - 6.1f*u,  x + 4.3f*u, iy - 6.1f*u, cc);
     Box(x, -8.0f, -3.1f, 8.0f, 0.9f, cc);
 
-    x = cx - 17.5f*u;                              // фары
+    x = cx - (hasLock ? 17.5f : 0.0f)*u;           // фары
     Box(x, -10.5f, -6.1f, -0.5f, 5.9f, lamp);
     for (int i = 0; i < 3; ++i)
         Box(x, 0.5f, -4.1f + i*4.0f, 10.5f, -2.2f + i*4.0f, lines);
 
-    x = cx + 17.5f*u;                              // замок: дужка со скошенными углами
-    Box(x, -5.5f, -0.8f, 5.5f, 5.9f, li);
-    float up = -2.0f * LockLift();                // у открытого дужка поднята
-    Box(x, -2.5f, -6.1f + up, 2.5f, -4.4f + up, li);
-    for (int s = -1; s <= 1; s += 2)
+    if (hasLock)
     {
-        float leg = s > 0 ? -0.7f - 2.3f * LockLift() : -0.7f;   // правый конец выходит из корпуса
-        Box(x, s < 0 ? -4.5f : 2.8f, -4.6f + up, s < 0 ? -2.8f : 4.5f, leg, li);
-        float top = iy + (up - 6.1f)*u, side = iy + (up - 4.6f)*u;
-        Poly(x + s*4.5f*u, side,  x + s*2.5f*u, side,  x + s*2.5f*u, top,  x + s*2.5f*u, top, li);
+        x = cx + 17.5f*u;                              // замок: дужка со скошенными углами
+        Box(x, -5.5f, -0.8f, 5.5f, 5.9f, li);
+        float up = -2.0f * LockLift();                // у открытого дужка поднята
+        Box(x, -2.5f, -6.1f + up, 2.5f, -4.4f + up, li);
+        for (int s = -1; s <= 1; s += 2)
+        {
+            float leg = s > 0 ? -0.7f - 2.3f * LockLift() : -0.7f;   // правый конец выходит из корпуса
+            Box(x, s < 0 ? -4.5f : 2.8f, -4.6f + up, s < 0 ? -2.8f : 4.5f, leg, li);
+            float top = iy + (up - 6.1f)*u, side = iy + (up - 4.6f)*u;
+            Poly(x + s*4.5f*u, side,  x + s*2.5f*u, side,  x + s*2.5f*u, top,  x + s*2.5f*u, top, li);
+        }
     }
 
-    x = cx + 52.5f*u;                              // питание
+    x = cx + (hasLock ? 52.5f : 35.0f)*u;          // питание
     Band(x, iy + 0.4f*u, 5.4f*u, 7.6f*u, -60, 240, 20, ei);
     if (e > 0.02f) Box(x, -1.1f, -0.1f - 8.0f*e, 1.1f, -0.1f, ei);   // палочка растёт, как на кнопке
 }
@@ -621,6 +633,7 @@ static void HeadIcon(float x, float y, float r, float s)
 static void ButtonIcons()
 {
     float r = btnR, y = btnY;
+    if (hasLock)
     {
         const CRGBA lc = LockColor();
         float x = btnX[0], lift = LockLift();
@@ -970,13 +983,42 @@ static bool SignalTouch(float x, float y)
     return true;
 }
 
+static void* noTailBike = nullptr;   // мотоцикл игрока с включённой фарой
+static uintptr_t gameBase = 0;
+static void (*Flare_orig)(unsigned, void*, unsigned char, unsigned char, unsigned char, unsigned char,
+                          const float*, float, float, unsigned char, unsigned char, unsigned char,
+                          unsigned char, unsigned char, float, bool, float, bool, float, bool, bool);
+// красный огонь, который ставит отрисовка мотоцикла игрока, не пропускаем
+static void Flare_hook(unsigned id, void* who, unsigned char r, unsigned char g, unsigned char b, unsigned char a,
+                       const float* pos, float size, float range, unsigned char t1, unsigned char t2,
+                       unsigned char t3, unsigned char t4, unsigned char t5, float angle, bool b1, float nearClip,
+                       bool b2, float speed, bool b3, bool b4)
+{
+    uintptr_t from = (uintptr_t)__builtin_return_address(0) - gameBase;
+    if (noTailBike && from > 0x565800 && from < 0x565A00 && r > 0 && g < r/2 && b < r/2 &&
+        (who == noTailBike || id - (unsigned)(uintptr_t)noTailBike < 64u))
+        return;
+    Flare_orig(id, who, r, g, b, a, pos, size, range, t1, t2, t3, t4, t5, angle, b1, nearClip, b2, speed, b3, b4);
+}
+
 static void HudDraw_hook()
 {
     HudDraw_orig();
 
     void* veh = MyVehicle();
     UpdateLock(veh);
-    AddMenuItem();          // к этому моменту все моды уже загружены
+    AddMenuItem();
+    bool bike = false;
+    noTailBike = nullptr;
+    if (veh)
+    {
+        int model = *(int16_t*)((uintptr_t)veh + 0x26);
+        bike = Is(IsBike, model);
+        hasLock = !(bike || Is(IsBmx, model) || Is(IsQuad, model) || Is(IsBoat, model));
+        // поворотники только у машин; если проверки не нашлись, оставляем как было
+        hasSignals = !IsCar || Is(IsCar, model) || Is(IsMonster, model);
+        if (!hasSignals) sigMode = 0;
+    }          // к этому моменту все моды уже загружены
     Lamps(veh);
     if (!veh)
     {
@@ -1016,6 +1058,7 @@ static void HudDraw_hook()
         AT(uint8_t, V_FLAGS) &= ~0x10;
     }
     bool lights = ((AT(uint8_t, V_LIGHTS) >> 3) & 3) == 2;
+    if (bike && lights) noTailBike = veh;     // у мотоцикла горит только передняя фара
 
     // запоминаем настройки графики, чтобы вернуть их другим модам
     void* oldTexture = nullptr;
@@ -1090,12 +1133,15 @@ static void HudDraw_hook()
     for (int i = 0; i < 3; ++i)
     {
         btnX[i] = w * 0.295f - h * 0.145f + i * btnR * 2.5f;   // в 1 мм от стрелок
+        // без замка две кнопки встают по центру под спидометром
+        if (!hasLock) btnX[i] = i == 0 ? -100000.0f : btnX[i] - 1.25f * btnR;
+        if (i == 0 && !hasLock) continue;
         Arc(btnX[i], btnY, 0,          btnR*0.925f, 0, 360, GLASS);   // тёмный прозрачный круг
         Arc(btnX[i], btnY, btnR*0.925f, btnR,       0, 360, RIM);     // тонкая белая обводка
     }
 
     ButtonIcons();
-    SignalButtons(w, h, cx);
+    if (hasSignals) SignalButtons(w, h, cx);
 
     // текст
     char buf[16];
@@ -1108,7 +1154,30 @@ static void HudDraw_hook()
     float dx = v[0]-lastV[0], dy = v[1]-lastV[1], dz = v[2]-lastV[2];
     float jerk = sqrtf(dx*dx + dy*dy + dz*dz) * 180.0f;     // км/ч за один кадр
     if (veh != hitCar || now - hitTime > 0.3) { hitCar = veh; hitUntil = 0.0; }
-    else if (health < lastHp - 0.5f || jerk > fmaxf(2.5f, 90.0f * hdt)) hitUntil = now + 0.8;
+    else
+    {
+        float less = bike ? 1.05f : 1.0f;    // на мотоцикле чувствительность на 5% ниже
+        if (health < lastHp - 0.5f*less || jerk > fmaxf(2.5f, 90.0f * hdt) * less)
+        {
+            hitUntil = now + 0.8;
+            hitKind = 0;
+        }
+        // пешеходы и предметы почти не толкают машину: берём то, что игра записала при касании
+        static void* lastEnt = nullptr;
+        static double entTime = 0.0;
+        void* ent = AT(void*, 0xE0);
+        uint8_t type = 0;
+        if (kmh > 12.0f * less && AT(float, 0xDC) > 0.0f && ent &&
+            (ent != lastEnt || now - entTime > 1.0) &&
+            SafeRead((uintptr_t)ent + 0x3A, &type, 1) && ((type & 7) == 3 || (type & 7) == 4))
+        {
+            lastEnt = ent;
+            entTime = now;
+            hitKind = (type & 7) == 3 ? 1 : 2;
+            double until = now + (hitKind == 1 ? 0.55 : 0.65);   // эффект полегче, чем об стену
+            if (until > hitUntil) hitUntil = until;
+        }
+    }
     lastV[0] = v[0]; lastV[1] = v[1]; lastV[2] = v[2];
     lastHp = health;
     hitTime = now;
@@ -1136,7 +1205,7 @@ static void HudDraw_hook()
     if (hp < 0) hp = 0;
     if (hp > 100) hp = 100;
     snprintf(buf, sizeof(buf), "%d", hp);
-    SmallNumber(buf, cx - R*0.654f, cy + R*1.436f, R, carColor);
+    SmallNumber(buf, cx - R*(hasLock ? 0.654f : 0.449f), cy + R*1.436f, R, carColor);
     RenderState(1, oldTexture);
     RenderState(12, oldAlpha);
 
@@ -1179,11 +1248,11 @@ static void Touch_hook(int type, int finger, int x, int y)
     Touch_orig(type, finger, x, y);
     // 2 = нажатие; в паузе и меню спидометр не рисуется, и кнопки молчат
     if (type != 2 || Now() - drawnAt > 0.5) return;
-    if (x < btnX[0] - btnR * (y > btnY - btnR*1.5f ? 1.15f : 1.7f)) return;   // левее уже стрелки управления
+    if (x < btnX[hasLock ? 0 : 1] - btnR * (y > btnY - btnR*1.5f ? 1.15f : 1.7f)) return;   // левее уже стрелки управления
 
     void* veh = MyVehicle();
     if (!veh) return;
-    if (SignalTouch((float)x, (float)y)) return;
+    if (hasSignals && SignalTouch((float)x, (float)y)) return;
 
     // ближайшая кнопка; зона нажатия заметно больше самого круга
     int i = -1;
@@ -1252,7 +1321,7 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v74", "w");
+    Log("load: старт v75", "w");
     LoadUnit();
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
@@ -1286,6 +1355,15 @@ ON_MOD_LOAD()
     }
     if (!HookSlot(base + SLOT_TOUCH, (void*)Touch_hook, (void**)&Touch_orig))
         Log("load: кнопки не подключены");
+    SYM(IsBike,    "_ZN10CModelInfo11IsBikeModelEi");
+    SYM(IsBmx,     "_ZN10CModelInfo10IsBmxModelEi");
+    SYM(IsQuad,    "_ZN10CModelInfo15IsQuadBikeModelEi");
+    SYM(IsBoat,    "_ZN10CModelInfo11IsBoatModelEi");
+    SYM(IsCar,     "_ZN10CModelInfo10IsCarModelEi");
+    SYM(IsMonster, "_ZN10CModelInfo19IsMonsterTruckModelEi");
+    gameBase = base;
+    if (!HookSlot(base + 0x66E5B0, (void*)Flare_hook, (void**)&Flare_orig))
+        Log("load: задний фонарь мотоцикла не подключен");
     CancelEngineSound = (decltype(CancelEngineSound))aml->GetSym(game, "_ZN21CAEVehicleAudioEntity24CancelVehicleEngineSoundEs");
     if (!CancelEngineSound ||
         !HookSlot(base + SLOT_PLAYER_ENGINE, (void*)PlayerEngine_hook, (void**)&PlayerEngine_orig) ||
