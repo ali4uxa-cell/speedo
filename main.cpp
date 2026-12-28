@@ -731,6 +731,31 @@ static bool SigAlive()
 
 static void DrawLamps();
 
+// поворотник сам гаснет после поворота: набрали угол в сторону сигнала и выровнялись
+static void AutoCancel()
+{
+    static double start = 0.0, last = 0.0, turning = 0.0;
+    static float heading = 0.0f, total = 0.0f;
+    uintptr_t m = 0;
+    float v[8];
+    if ((sigMode != 1 && sigMode != 2) ||          // аварийку не трогаем
+        !SafeRead((uintptr_t)sigCar + 0x14, &m, sizeof(m)) || !SafeRead(m, v, sizeof(v))) return;
+    float now_h = atan2f(-v[4], v[5]);             // растёт при повороте влево
+    double now = Now();
+    if (start != sigStart) { start = sigStart; last = turning = now; heading = now_h; total = 0.0f; return; }
+    float d = now_h - heading;
+    if (d >  3.14159265f) d -= 6.2831853f;
+    if (d < -3.14159265f) d += 6.2831853f;
+    float dt = (float)(now - last);
+    heading = now_h;
+    last = now;
+    if (dt <= 0.0f) return;
+    total += sigMode == 1 ? d : -d;
+    if (total < 0.0f) total = 0.0f;                // вильнули в другую сторону: счёт заново
+    if (fabsf(d) / dt > 0.2f) turning = now;       // ещё крутим руль
+    if (total > 0.8f && now - turning > 0.4) sigMode = 0;     // повернули больше 45° и выровнялись
+}
+
 static void Lamps(void* mine)
 {
     // другая техника, в том числе новая на месте удалённой старой: всё выключено
@@ -745,6 +770,7 @@ static void Lamps(void* mine)
     // после выхода остаётся мигать только аварийка
     if (!mine && sigMode != 3) { sigMode = 0; return; }
     if (!SigAlive()) { sigMode = 0; return; }
+    if (mine) { AutoCancel(); if (!sigMode) return; }
     if (mine) ClickSound();                 // щёлкает, пока сидишь внутри
     if (!lampsInLoop) DrawLamps();          // запасной путь, если игровой цикл не перехвачен
 }
@@ -1139,7 +1165,7 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v69", "w");
+    Log("load: старт v70", "w");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
