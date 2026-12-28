@@ -6,6 +6,10 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <time.h>
+#include <dlfcn.h>
+#include <SLES/OpenSLES.h>
+#include <SLES/OpenSLES_Android.h>
+#include "zvuk.h"
 
 MYMOD(my.gtasa.speedo, MySpeedo, 0.2, Me)
 NEEDGAME(com.rockstargames.gtasa)
@@ -601,21 +605,78 @@ static void (*FrontSound)(void*, int, float, float);
 static void*  Audio;
 
 // один цикл 0.75 с: плавно загорается, держится, плавно гаснет, пауза
-static float Phase() { return (float)fmod(Now() - sigStart, 0.75); }
+static float Phase() { return (float)fmod(Now() - sigStart, 0.70); }
 static float Ease(float v) { v = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); return v * v * (3.0f - 2.0f * v); }
 static float Fade()     // яркость 0..1
 {
     float t = Phase();
-    return Ease(t / 0.12f) * (1.0f - Ease((t - 0.45f) / 0.15f));
+    return Ease(t / 0.05f) * (1.0f - Ease((t - 0.31f) / 0.08f));
 }
-static bool  Lit()   { return Phase() < 0.52f; }      // для щелчков
+static bool  Lit()   { return Phase() < 0.35f; }      // для щелчков
 
-// "тик" при загорании и чуть ниже "так" при гашении
+// свой проигрыватель на OpenSL ES, библиотека берётся на ходу (без правки сборки)
+static SLAndroidSimpleBufferQueueItf clickQueue;
+
+static bool SoundInit()
+{
+    void* lib = dlopen("libOpenSLES.so", RTLD_NOW);
+    if (!lib) return false;
+    typedef SLresult (*Create)(SLObjectItf*, SLuint32, const SLEngineOption*, SLuint32,
+                               const SLInterfaceID*, const SLboolean*);
+    Create create = (Create)dlsym(lib, "slCreateEngine");
+    SLInterfaceID* idEngine = (SLInterfaceID*)dlsym(lib, "SL_IID_ENGINE");
+    SLInterfaceID* idPlay   = (SLInterfaceID*)dlsym(lib, "SL_IID_PLAY");
+    SLInterfaceID* idQueue  = (SLInterfaceID*)dlsym(lib, "SL_IID_ANDROIDSIMPLEBUFFERQUEUE");
+    if (!create || !idEngine || !idPlay || !idQueue) return false;
+
+    SLObjectItf engineObj, mix, player;
+    SLEngineItf engine;
+    if (create(&engineObj, 0, nullptr, 0, nullptr, nullptr) != SL_RESULT_SUCCESS ||
+        (*engineObj)->Realize(engineObj, SL_BOOLEAN_FALSE) != SL_RESULT_SUCCESS ||
+        (*engineObj)->GetInterface(engineObj, *idEngine, &engine) != SL_RESULT_SUCCESS ||
+        (*engine)->CreateOutputMix(engine, &mix, 0, nullptr, nullptr) != SL_RESULT_SUCCESS ||
+        (*mix)->Realize(mix, SL_BOOLEAN_FALSE) != SL_RESULT_SUCCESS) return false;
+
+    SLDataLocator_AndroidSimpleBufferQueue from = { SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE, 2 };
+    SLDataFormat_PCM pcm = { SL_DATAFORMAT_PCM, 1, SL_SAMPLINGRATE_22_05,
+                             SL_PCMSAMPLEFORMAT_FIXED_16, SL_PCMSAMPLEFORMAT_FIXED_16,
+                             SL_SPEAKER_FRONT_CENTER, SL_BYTEORDER_LITTLEENDIAN };
+    SLDataSource source = { &from, &pcm };
+    SLDataLocator_OutputMix to = { SL_DATALOCATOR_OUTPUTMIX, mix };
+    SLDataSink sink = { &to, nullptr };
+    const SLInterfaceID need[1] = { *idQueue };
+    const SLboolean yes[1] = { SL_BOOLEAN_TRUE };
+    SLPlayItf play;
+    if ((*engine)->CreateAudioPlayer(engine, &player, &source, &sink, 1, need, yes) != SL_RESULT_SUCCESS ||
+        (*player)->Realize(player, SL_BOOLEAN_FALSE) != SL_RESULT_SUCCESS ||
+        (*player)->GetInterface(player, *idPlay, &play) != SL_RESULT_SUCCESS ||
+        (*player)->GetInterface(player, *idQueue, &clickQueue) != SL_RESULT_SUCCESS) return false;
+    return (*play)->SetPlayState(play, SL_PLAYSTATE_PLAYING) == SL_RESULT_SUCCESS;
+}
+
+// "тик" при загорании, "так" при гашении; у аварийки свои
 static void ClickSound()
 {
     static bool was = false;
+    static int ready = -1;
+    static double start = 0.0;
+    if (start != sigStart) { start = sigStart; was = false; }   // новое включение: первый "тик" не теряется
     bool lit = sigMode != 0 && Lit();
-    if (sigMode && lit != was && FrontSound) FrontSound(Audio, SND_TICK, 0.0f, lit ? 1.0f : 0.8f);
+    if (sigMode && lit != was)
+    {
+        if (ready < 0)
+        {
+            ready = SoundInit();
+            Log(ready ? "звук: щелчки из записи" : "звук: игровой");
+        }
+        const int16_t* data = sigMode == 3 ? (lit ? HAZ_TIK : HAZ_TAK) : (lit ? TURN_TIK : TURN_TAK);
+        if (ready)
+        {
+            (*clickQueue)->Clear(clickQueue);
+            (*clickQueue)->Enqueue(clickQueue, data, sizeof(HAZ_TIK));
+        }
+        else if (FrontSound) FrontSound(Audio, SND_TICK, 0.0f, lit ? 1.0f : 0.8f);
+    }
     was = lit;
 }
 
@@ -737,7 +798,7 @@ static void SignalButtons(float w, float h, float cx)
     sigX[1] = mid + h * 0.25f;     sigY[1] = h * 0.795f; sigR[1] = h * 0.034f;   // над фарами
     sigX[2] = cx;                  sigY[2] = h * 0.799f; sigR[2] = h * 0.018f;   // аварийка внизу круга, под передачей
     float fade = Fade();
-    float fill = Ease(Phase() / 0.36f);          // сколько стрелки уже заполнено
+    float fill = Ease(Phase() / 0.22f);          // сколько стрелки уже заполнено
     for (int i = 0; i < 3; ++i)
     {
         float x = sigX[i], y = sigY[i], r = sigR[i];
@@ -1078,7 +1139,7 @@ static bool HookSlot(uintptr_t slot, void* hook, void** orig)
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v67", "w");
+    Log("load: старт v69", "w");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
 
