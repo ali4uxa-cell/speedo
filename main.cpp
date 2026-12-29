@@ -11,7 +11,7 @@
 #include <SLES/OpenSLES_Android.h>
 #include "zvuk.h"
 
-MYMOD(my.gtasa.speedo, MySpeedo, 0.2, Me)
+MYMOD(my.gtasa.speedo, MySpeedo, 1.10, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 struct CRGBA { uint8_t r, g, b, a; };
@@ -51,6 +51,8 @@ static void Log(const char* msg, const char* mode = "a")
     fclose(f);
 }
 static float btnX[3], btnY, btnR;
+// место блока по горизонтали: центр спидометра стоит на 76% ширины экрана
+#define BLOCK_X(w, h) ((w) * 0.76f + (h) * 0.02f)
 
 // какой транспорт: спрашиваем у самой игры по номеру модели
 typedef int (*ModelCheck)(int);
@@ -980,7 +982,7 @@ static void DrawLamps()
 
 static void SignalButtons(float w, float h, float cx)
 {
-    float mid = w * 0.295f - h * 0.145f;
+    float mid = BLOCK_X(w, h) - h * 0.145f;
     sigX[0] = mid;                 sigY[0] = h * 0.795f; sigR[0] = h * 0.034f;   // над замком
     sigX[1] = mid + h * 0.25f;     sigY[1] = h * 0.795f; sigR[1] = h * 0.034f;   // над фарами
     sigX[2] = cx;                  sigY[2] = h * 0.799f; sigR[2] = h * 0.018f;   // аварийка внизу круга, под передачей
@@ -1324,7 +1326,7 @@ static void HudDraw_hook()
     RenderState(12, (void*)1);    // прозрачность
 
     // круг: чёрная обводка, серое кольцо, красная зона
-    float cx = w * 0.295f - h * 0.02f;    // ровно над средней кнопкой
+    float cx = BLOCK_X(w, h) - h * 0.02f;    // ровно над средней кнопкой
     float cy = h * (bare ? 0.835f : 0.71f), R = h * 0.08976f;   // без кнопок круг опускается к стрелкам
     Arc(cx, cy, R*0.725f, R*1.065f, 120, 420, BLACK);
     Arc(cx, cy, R*0.78f,  R,        120, 390, TRACK);
@@ -1387,7 +1389,7 @@ static void HudDraw_hook()
     btnY = h * 0.91f;
     for (int i = 0; !bare && i < 3; ++i)
     {
-        btnX[i] = w * 0.295f - h * 0.145f + i * btnR * 2.5f;   // в 1 мм от стрелок
+        btnX[i] = BLOCK_X(w, h) - h * 0.145f + i * btnR * 2.5f;   // в 1 мм от стрелок
         // без замка две кнопки встают по центру под спидометром
         if (!hasLock) btnX[i] = i == 0 ? -100000.0f : btnX[i] - 1.25f * btnR;
         if (i == 0 && !hasLock) continue;
@@ -1629,6 +1631,7 @@ static void Touch_hook(int type, int finger, int x, int y)
     // 2 = нажатие; в паузе и меню спидометр не рисуется, и кнопки молчат
     if (type != 2 || Now() - drawnAt > 0.5) return;
     if (x < btnX[hasLock ? 0 : 1] - btnR * (y > btnY - btnR*1.5f ? 1.15f : 1.7f)) return;   // левее уже стрелки управления
+    if (x > btnX[2] + btnR * 1.2f) return;   // правее уже педали газа и тормоза
 
     void* veh = MyVehicle();
     if (!veh || bare) return;
