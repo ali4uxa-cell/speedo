@@ -1135,6 +1135,14 @@ static float DriverHealth()
     return v[0] + v[2];
 }
 
+// громкость неудачной попытки: вторая половина плавно сходит на нет
+static float FailGain(size_t i, size_t count)
+{
+    size_t fade = count / 2;
+    if (i >= count) return 0.0f;
+    return i + fade < count ? 1.0f : (float)(count - i) / (float)fade;
+}
+
 // тряска повторяет громкость записи запуска; в конце звука двигатель заводится
 static void StartUpdate(void* veh)
 {
@@ -1158,6 +1166,7 @@ static void StartUpdate(void* veh)
     size_t n = 0;
     for (size_t i = from; i < from + 1024 && i < total; ++i, ++n) sum += (float)ENG_ON[i] * (float)ENG_ON[i];
     float level = n ? fminf(sqrtf(sum / (float)n) / 8000.0f, 1.0f) : 0.0f;
+    if (!startOk) level *= FailGain(from, (size_t)(startLen * 22050.0));     // тряска стихает вместе со звуком
     uintptr_t matrix = AT(uintptr_t, 0x14);
     if (!matrix) return;
     const float* forward = (const float*)(matrix + 0x10);
@@ -1195,7 +1204,15 @@ static void StartEngine(void* veh)
     startCar = veh;
     startTime = keyTurned = Now();
     startLen = (double)bytes / 44100.0;
-    if (SoundReady()) Play(engineQueue, ENG_ON, bytes);
+    static int16_t failed[sizeof(ENG_ON) / sizeof(int16_t)];
+    const int16_t* sound = ENG_ON;
+    if (!startOk)
+    {
+        size_t count = bytes / sizeof(int16_t);
+        for (size_t i = 0; i < count; ++i) failed[i] = (int16_t)(ENG_ON[i] * FailGain(i, count));
+        sound = failed;
+    }
+    if (SoundReady()) Play(engineQueue, sound, bytes);
 }
 
 // 3. вышел: фары гаснут, поворотники и аварийка остаются. Сел обратно: фары как были
@@ -1401,6 +1418,17 @@ static void HudDraw_hook()
         }
         // кулаки и оружие: по водителю или по машине, даже если здоровье не убыло
         if (pendingHit) { hitUntil = now + 0.8; hitKind = 0; }
+        // столкновение со стеной, столбом, машиной, человеком: сила и направление из самой игры.
+        // Толчок почти вертикальный (дорога, приземление) не считается: тормоз и занос не мешают
+        static float lastImpact = 0.0f;
+        float impact = AT(float, 0xDC), mass = AT(float, 0x90), upward = AT(float, 0xEC);
+        if (impact != lastImpact && AT(void*, 0xE0) && mass > 1.0f && fabsf(upward) < 0.7f &&
+            impact / mass * 180.0f > 0.5f * less)
+        {
+            if (now >= hitUntil) hitKind = 0;
+            hitUntil = now + 0.8;
+        }
+        lastImpact = impact;
         // пешеходы и предметы почти не толкают машину: берём то, что игра записала при касании
         static void* lastEnt = nullptr;
         static double entTime = 0.0;
@@ -1508,6 +1536,20 @@ static void VehDamage_hook(void* veh, void* from, int weapon, uint32_t dmg, uint
     VehDamage_orig(veh, from, weapon, dmg, a, b, c);
 }
 
+// удар по кузову. При обычных столкновениях игра зовёт это с силой 0, их ловит HudDraw
+typedef void (*BodyDamage)(void*, uint32_t, uint32_t, void*, void*, void*, int);
+static BodyDamage CarBody_orig, BikeBody_orig;
+static void CarBody_hook(void* veh, uint32_t force, uint32_t piece, void* from, void* pos, void* normal, int weapon)
+{
+    if (force && veh == MyVehicle()) pendingHit = true;
+    CarBody_orig(veh, force, piece, from, pos, normal, weapon);
+}
+static void BikeBody_hook(void* veh, uint32_t force, uint32_t piece, void* from, void* pos, void* normal, int weapon)
+{
+    if (force && veh == MyVehicle()) pendingHit = true;
+    BikeBody_orig(veh, force, piece, from, pos, normal, weapon);
+}
+
 // удар кулаком, холодным оружием или пуля по самому игроку
 static int (*PedDamage_orig)(void*, void*, int, int, int, int);
 static int PedDamage_hook(void* ped, void* from, int weapon, int dmg, int piece, int dir)
@@ -1604,7 +1646,7 @@ static int TestMode()
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v103", "w");
+    Log("load: старт v104", "w");
     LoadUnit();
     int test = TestMode();
     if (test == 2) { Log("проверка 2: мод выключен"); return; }
@@ -1678,6 +1720,10 @@ ON_MOD_LOAD()
     if (!FrontSound || !Audio) { FrontSound = nullptr; Log("load: щелчки поворотников не подключены"); }
     void* vd = (void*)aml->GetSym(game, "_ZN8CVehicle13InflictDamageEP7CEntity11eWeaponTypef7CVector");
     if (vd) aml->Hook(vd, (void*)VehDamage_hook, (void**)&VehDamage_orig);
+    void* car = (void*)aml->GetSym(game, "_ZN11CAutomobile13VehicleDamageEftP7CEntityP7CVectorS3_11eWeaponType");
+    if (car) aml->Hook(car, (void*)CarBody_hook, (void**)&CarBody_orig);
+    void* moto = (void*)aml->GetSym(game, "_ZN5CBike13VehicleDamageEftP7CEntityP7CVectorS3_11eWeaponType");
+    if (moto) aml->Hook(moto, (void*)BikeBody_hook, (void**)&BikeBody_orig);
     Log(vd ? "урон машине: перехвачен" : "урон машине: функция не найдена");
     void* pd = (void*)aml->GetSym(game, "_ZN7CWeapon19GenerateDamageEventEP4CPedP7CEntity11eWeaponTypei14ePedPieceTypesi");
     if (pd) aml->Hook(pd, (void*)PedDamage_hook, (void**)&PedDamage_orig);
