@@ -1171,17 +1171,20 @@ static void StartUpdate(void* veh)
     if (!matrix) return;
     const float* forward = (const float*)(matrix + 0x10);
     float* turn = (float*)((uintptr_t)veh + 0x54);        // скорость вращения
-    float push = 0.006f * level * sinf((float)t * 6.2831853f * 12.0f);
+    int kind = *(int16_t*)((uintptr_t)veh + 0x26);
+    float push = (Is(IsBike, kind) ? 0.0025f : 0.006f) * level * sinf((float)t * 6.2831853f * 12.0f);
     for (int i = 0; i < 3; ++i) turn[i] += forward[i] * push;
 }
 
-// тряска и неудачный запуск только у машин: легковые, грузовые, багги, монстры, квадроциклы
+// тряска и неудачный запуск: машины, грузовики, багги, квадроциклы, мотоциклы, скутеры
 static bool StartsHard(void* veh)
 {
     int model = *(int16_t*)((uintptr_t)veh + 0x26);
-    if (model == 485 || model == 583) return false;                    // аэропортные: багажный тягач и буксир
+    if (model == 485 || model == 583 || model == 531) return false;    // аэропортные и трактор
     if (model == 441 || model == 564 || model == 594) return false;    // игрушки на пульте
-    return Is(IsCar, model) || Is(IsMonster, model) || Is(IsQuad, model);
+    if (model == 464 || model == 465 || model == 501) return false;    // радиомодели самолёта и вертолётов
+    return Is(IsCar, model) || Is(IsMonster, model) || Is(IsQuad, model) ||
+           Is(IsBike, model);                                         // мотоциклы и скутеры
 }
 
 static void StartEngine(void* veh)
@@ -1550,6 +1553,68 @@ static void BikeBody_hook(void* veh, uint32_t force, uint32_t piece, void* from,
     BikeBody_orig(veh, force, piece, from, pos, normal, weapon);
 }
 
+// любое столкновение машины игрока: стена, столб, забор, предмет, человек, другая машина.
+// Нормаль почти вверх (дорога, приземление) и еле заметные касания не считаются
+static void Touched(void* a, void* b, const float* colPoint, const float* impulse)
+{
+    void* mine = MyVehicle();
+    if (!mine || (a != mine && b != mine)) return;
+    float mass = *(float*)((uintptr_t)mine + 0x90);
+    if (fabsf(colPoint[6]) < 0.7f && mass > 1.0f && fabsf(*impulse) / mass * 180.0f > 0.3f) pendingHit = true;
+}
+
+typedef int (*Solid)(void*, void*, float*, float*);
+typedef int (*Both)(void*, void*, float*, float*, float*);
+typedef int (*Alt)(void*, void*, float*, float*, void*, void*);
+static Solid Apply_orig, Soft_orig;
+static Both  ApplyBoth_orig, SoftBoth_orig;
+static Alt   ApplyAlt_orig;
+static int Apply_hook(void* me, void* other, float* cp, float* imp)
+{
+    int r = Apply_orig(me, other, cp, imp);
+    if (r & 0xFF) Touched(me, other, cp, imp);
+    return r;
+}
+static int Soft_hook(void* me, void* other, float* cp, float* imp)
+{
+    int r = Soft_orig(me, other, cp, imp);
+    if (r & 0xFF) Touched(me, other, cp, imp);
+    return r;
+}
+static int ApplyBoth_hook(void* me, void* other, float* cp, float* imp, float* imp2)
+{
+    int r = ApplyBoth_orig(me, other, cp, imp, imp2);
+    if (r & 0xFF) Touched(me, other, cp, imp);
+    return r;
+}
+static int SoftBoth_hook(void* me, void* other, float* cp, float* imp, float* imp2)
+{
+    int r = SoftBoth_orig(me, other, cp, imp, imp2);
+    if (r & 0xFF) Touched(me, other, cp, imp);
+    return r;
+}
+static int ApplyAlt_hook(void* me, void* other, float* cp, float* imp, void* v1, void* v2)
+{
+    int r = ApplyAlt_orig(me, other, cp, imp, v1, v2);
+    if (r & 0xFF) Touched(me, other, cp, imp);
+    return r;
+}
+
+// ломающиеся столбы и заборы: игра сообщает предмету, кто его ударил
+static void (*Object_orig)(void*, uint32_t, void*, void*, void*, int);
+static void Object_hook(void* object, uint32_t force, void* pos, void* normal, void* from, int weapon)
+{
+    if (from && from == MyVehicle()) pendingHit = true;
+    Object_orig(object, force, pos, normal, from, weapon);
+}
+
+static void HookByName(void* game, const char* name, void* hook, void** orig)
+{
+    void* f = (void*)aml->GetSym(game, name);
+    if (f) aml->Hook(f, hook, orig);
+    else Log(name);          // в журнале видно, чего не нашлось
+}
+
 // удар кулаком, холодным оружием или пуля по самому игроку
 static int (*PedDamage_orig)(void*, void*, int, int, int, int);
 static int PedDamage_hook(void* ped, void* from, int weapon, int dmg, int piece, int dir)
@@ -1646,7 +1711,7 @@ static int TestMode()
 
 ON_MOD_LOAD()
 {
-    Log("load: старт v104", "w");
+    Log("load: старт v107", "w");
     LoadUnit();
     int test = TestMode();
     if (test == 2) { Log("проверка 2: мод выключен"); return; }
@@ -1718,6 +1783,12 @@ ON_MOD_LOAD()
     FrontSound = (decltype(FrontSound))aml->GetSym(game, "_ZN12CAudioEngine24ReportFrontendAudioEventEiff");
     Audio = (void*)aml->GetSym(game, "AudioEngine");
     if (!FrontSound || !Audio) { FrontSound = nullptr; Log("load: щелчки поворотников не подключены"); }
+    HookByName(game, "_ZN9CPhysical14ApplyCollisionEP7CEntityR9CColPointRf", (void*)Apply_hook, (void**)&Apply_orig);
+    HookByName(game, "_ZN9CPhysical14ApplyCollisionEPS_R9CColPointRfS3_", (void*)ApplyBoth_hook, (void**)&ApplyBoth_orig);
+    HookByName(game, "_ZN9CPhysical17ApplyCollisionAltEP7CEntityR9CColPointRfR7CVectorS6_", (void*)ApplyAlt_hook, (void**)&ApplyAlt_orig);
+    HookByName(game, "_ZN9CPhysical18ApplySoftCollisionEP7CEntityR9CColPointRf", (void*)Soft_hook, (void**)&Soft_orig);
+    HookByName(game, "_ZN9CPhysical18ApplySoftCollisionEPS_R9CColPointRfS3_", (void*)SoftBoth_hook, (void**)&SoftBoth_orig);
+    HookByName(game, "_ZN7CObject12ObjectDamageEfP7CVectorS1_P7CEntity11eWeaponType", (void*)Object_hook, (void**)&Object_orig);
     void* vd = (void*)aml->GetSym(game, "_ZN8CVehicle13InflictDamageEP7CEntity11eWeaponTypef7CVector");
     if (vd) aml->Hook(vd, (void*)VehDamage_hook, (void**)&VehDamage_orig);
     void* car = (void*)aml->GetSym(game, "_ZN11CAutomobile13VehicleDamageEftP7CEntityP7CVectorS3_11eWeaponType");
