@@ -1,0 +1,47 @@
+name: Build DrawDist
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'DrawDist/**'
+      - '.github/workflows/drawdist.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get AML and SAUtils files
+        run: |
+          git clone --depth 1 https://github.com/AndroidModLoader/AndroidModLoader /tmp/aml
+          cp -r /tmp/aml/mod DrawDist/
+          curl -fsSL https://raw.githubusercontent.com/AndroidModLoader/SAUtils/main/isautils.h -o DrawDist/isautils.h
+
+      - name: Build
+        working-directory: DrawDist
+        run: |
+          cat > Android.mk << 'EOF'
+          LOCAL_PATH := $(call my-dir)
+          include $(CLEAR_VARS)
+          LOCAL_MODULE := DrawDist
+          LOCAL_SRC_FILES := main.cpp $(patsubst $(LOCAL_PATH)/%,%,$(wildcard $(LOCAL_PATH)/mod/*.cpp))
+          LOCAL_C_INCLUDES := $(LOCAL_PATH)
+          LOCAL_CFLAGS := -O2 -DNDEBUG
+          LOCAL_CPPFLAGS := -std=c++17
+          LOCAL_LDLIBS := -llog
+          include $(BUILD_SHARED_LIBRARY)
+          EOF
+          cat > Application.mk << 'EOF'
+          APP_ABI := armeabi-v7a
+          APP_PLATFORM := android-21
+          APP_STL := c++_static
+          EOF
+          "$ANDROID_NDK_LATEST_HOME/ndk-build" NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=Android.mk NDK_APPLICATION_MK=Application.mk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DrawDist
+          path: DrawDist/libs/armeabi-v7a/libDrawDist.so
+          if-no-files-found: error
