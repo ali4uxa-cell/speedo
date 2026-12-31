@@ -12,7 +12,7 @@ static float g_far  = 1.3f;   // дальность горизонта
 static int   g_mem  = 256;    // память стриминга, МБ
 
 // уровни для меню
-static const char* g_levelNames[] = { "NORMAL", "LOW", "MEDIUM", "HIGH", "MAX" };
+static const char* g_levelNames[] = { "Normal x1.0", "Low x1.4", "Medium x1.8", "High x2.4", "Max x3.0" };
 static const float g_levelDist[]  = { 1.0f, 1.4f, 1.8f, 2.4f, 3.0f };
 static const float g_levelFar[]   = { 1.0f, 1.15f, 1.3f, 1.6f, 2.0f };
 static int g_level = 2;
