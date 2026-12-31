@@ -42,7 +42,8 @@ static float Clamp(float v, float lo, float hi)
 DECL_HOOKv(ConstructRenderList)
 {
     // игра сама перезаписывает это значение, поэтому ставим каждый кадр
-    *ms_lodDistScale = g_dist;
+    // на NORMAL не вмешиваемся: работает ползунок самой игры
+    if (g_level > 0) *ms_lodDistScale = g_dist;
 
     if (ms_memoryAvailable)
     {
