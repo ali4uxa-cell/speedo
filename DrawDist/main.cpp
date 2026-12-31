@@ -85,7 +85,7 @@ ON_MOD_LOAD()
 }
 
 // пункт меню добавляем, когда SAUtils уже точно загружен
-ON_ALL_MODS_LOADED()
+extern "C" void OnAllModsLoaded()
 {
     ISAUtils* sautils = (ISAUtils*)GetInterface("SAUtils");
     if (!sautils) { logger->Error("SAUtils not found, no menu item"); return; }
