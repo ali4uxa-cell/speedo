@@ -3,60 +3,75 @@
 #include <mod/config.h>
 #include <mod/interface.h>
 #include "isautils.h"
+#include <stdint.h>
 
-MYMODCFG(net.speedo.drawdist, DrawDist, 1.0, speedo)
+MYMODCFG(net.speedo.drawdist, DrawDist, 1.3, speedo)
 NEEDGAME(com.rockstargames.gtasa)
 
-static float g_dist = 1.8f;   // дальность объектов
-static float g_far  = 1.3f;   // дальность горизонта
-static int   g_mem  = 256;    // память стриминга, МБ
+static float g_dist = 1.0f;   // дальность объектов
+static float g_far  = 1.0f;   // дальность горизонта
 
 // уровни для меню
-static const char* g_levelNames[] = { "Normal x1.0", "Low x1.4", "Medium x1.8", "High x2.4", "Max x3.0" };
-static const float g_levelDist[]  = { 1.0f, 1.4f, 1.8f, 2.4f, 3.0f };
-static const float g_levelFar[]   = { 1.0f, 1.15f, 1.3f, 1.6f, 2.0f };
-static int g_level = 2;
+static const char* g_levelNames[] = { "Normal", "Low x1.2", "Medium x1.4" };
+static const float g_levelDist[]  = { 1.0f, 1.2f, 1.4f };
+static const float g_levelFar[]   = { 1.0f, 1.0f, 1.1f };
+static int g_level = 0;
 
 static void ApplyLevel(int level)
 {
-    g_level = level < 0 ? 0 : (level > 4 ? 4 : level);
+    g_level = level < 0 ? 0 : (level > 2 ? 2 : level);
     g_dist = g_levelDist[g_level];
-    g_far  = g_levelFar[g_level];
+    g_far = g_levelFar[g_level];
 }
 
 static void OnLevelChanged(int oldVal, int newVal, void* data)
 {
     ApplyLevel(newVal);
-    cfg->Bind("Level", 2, "Draw")->SetInt(g_level);
+    cfg->Bind("SafeLevel", 0, "Draw")->SetInt(g_level);
     cfg->Save();
 }
 
 static float* ms_lodDistScale = nullptr;
-static unsigned int* ms_memoryAvailable = nullptr;
 
-static float Clamp(float v, float lo, float hi)
+// после загрузки и телепорта даём карте прогрузиться: дальность как в игре
+#define PAUSE_FRAMES 300
+static void* (*FindPed)(int);
+static int g_pause = PAUSE_FRAMES;
+
+static void WatchTeleport()
 {
-    return v < lo ? lo : (v > hi ? hi : v);
+    static float oldX, oldY;
+    uint8_t* ped = FindPed ? (uint8_t*)FindPed(-1) : nullptr;
+    if (!ped) { g_pause = PAUSE_FRAMES; return; }
+    float* m = *(float**)(ped + 0x14);
+    float* pos = m ? m + 12 : (float*)(ped + 4);
+    float dx = pos[0] - oldX, dy = pos[1] - oldY;
+    oldX = pos[0]; oldY = pos[1];
+    // больше 50 м за один кадр можно переместиться только телепортом
+    if (dx*dx + dy*dy > 50.0f * 50.0f) g_pause = PAUSE_FRAMES;
+    else if (g_pause > 0) g_pause--;
 }
 
 DECL_HOOKv(ConstructRenderList)
 {
     // игра сама перезаписывает это значение, поэтому ставим каждый кадр
     // на NORMAL не вмешиваемся: работает ползунок самой игры
-    if (g_level > 0) *ms_lodDistScale = g_dist;
-
-    if (ms_memoryAvailable)
-    {
-        unsigned int need = (unsigned int)g_mem * 1024u * 1024u;
-        if (*ms_memoryAvailable < need) *ms_memoryAvailable = need;
-    }
+    WatchTeleport();
+    if (g_level > 0 && g_pause == 0) *ms_lodDistScale = g_dist;
     ConstructRenderList();
 }
 
 DECL_HOOK(void*, SetFarClip, void* camera, float farClip)
 {
     // мелкие камеры (тени, отражения) не трогаем
-    if (farClip > 100.0f) farClip *= g_far;
+    if (farClip > 100.0f && g_pause == 0)
+    {
+        // потолок: если игра вернёт уже увеличенное значение,
+        // оно не будет расти без конца
+        float wanted = farClip * g_far;
+        float limit = farClip > 3000.0f ? farClip : 3000.0f;
+        farClip = wanted < limit ? wanted : limit;
+    }
     return SetFarClip(camera, farClip);
 }
 
@@ -64,15 +79,14 @@ ON_MOD_LOAD()
 {
     logger->SetTag("DrawDist");
 
-    ApplyLevel(cfg->GetInt("Level", 2, "Draw"));
-    g_mem  = (int)Clamp((float)cfg->GetInt("StreamingMB", 256, "Draw"), 50.0f, 512.0f);
+    ApplyLevel(cfg->Bind("SafeLevel", 0, "Draw")->GetInt());
     cfg->Save();
 
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) { logger->Error("libGTASA.so not found"); return; }
 
     ms_lodDistScale = (float*)aml->GetSym(game, "_ZN9CRenderer15ms_lodDistScaleE");
-    ms_memoryAvailable = (unsigned int*)aml->GetSym(game, "_ZN10CStreaming18ms_memoryAvailableE");
+    *(void**)&FindPed = (void*)aml->GetSym(game, "_Z13FindPlayerPedi");
     uintptr_t render = aml->GetSym(game, "_ZN9CRenderer19ConstructRenderListEv");
     uintptr_t farSym = aml->GetSym(game, "_Z23RwCameraSetFarClipPlaneP8RwCameraf");
 
@@ -82,7 +96,7 @@ ON_MOD_LOAD()
     if (farSym) HOOK(SetFarClip, farSym);
     else logger->Error("far clip symbol not found");
 
-    logger->Info("loaded: level %d, mem %d MB", g_level, g_mem);
+    logger->Info("loaded: level %d", g_level);
 }
 
 // пункт меню добавляем, когда SAUtils уже точно загружен
@@ -91,6 +105,6 @@ extern "C" void OnAllModsLoaded()
     ISAUtils* sautils = (ISAUtils*)GetInterface("SAUtils");
     if (!sautils) { logger->Error("SAUtils not found, no menu item"); return; }
 
-    sautils->AddClickableItem(SetType_Mods, "Draw Distance", g_level, 0, 4,
+    sautils->AddClickableItem(SetType_Mods, "Draw Distance", g_level, 0, 2,
                               g_levelNames, OnLevelChanged);
 }
